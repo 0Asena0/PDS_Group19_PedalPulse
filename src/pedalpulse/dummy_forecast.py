@@ -1,117 +1,84 @@
-from pathlib import Path
+"""Made-up forecasts in the format of docs/forecast_contract.md, for building and testing the dashboard.
+
+The numbers are a fixed daily profile times a random factor per station. They are not a model and must
+never be shown as real results; the dashboard marks files with data_mode = "dummy".
+
+Usage: uv run python -m pedalpulse.dummy_forecast [--start 2025-07-01] [--days 7]
+"""
+from __future__ import annotations
+
+import argparse
+from datetime import date, timedelta
+
 import numpy as np
 import pandas as pd
 
+from . import config
+from .dataset import release_path
 
-def load_cohort(cohort_path: Path) -> pd.DataFrame:
-    df = pd.read_csv(cohort_path)
-
-    # Spaltennamen vereinheitlichen, falls noch leicht abweichend benannt
-    rename_map = {}
-    if "start_station_id" in df.columns and "station_id" not in df.columns:
-        rename_map["start_station_id"] = "station_id"
-    if "start_station_name" in df.columns and "station_name" not in df.columns:
-        rename_map["start_station_name"] = "station_name"
-    if "latitude" in df.columns and "lat" not in df.columns:
-        rename_map["latitude"] = "lat"
-    if "longitude" in df.columns and "lon" not in df.columns:
-        rename_map["longitude"] = "lon"
-
-    df = df.rename(columns=rename_map)
-    df["station_id"] = df["station_id"].astype(str)
-    return df
+MODEL_VERSION = "dummy-v1"
+OUT_DIR = config.DATA_DIR / "predictions"
 
 
-def base_demand_profile(hour: int, is_weekend: bool) -> float:
-    if is_weekend:
-        return 2.5 + 9.0 * np.exp(-0.5 * ((hour - 14.5) / 3.5) ** 2)
-    morning_peak = 12.0 * np.exp(-0.5 * ((hour - 8.5) / 1.5) ** 2)
-    evening_peak = 15.0 * np.exp(-0.5 * ((hour - 17.5) / 2.0) ** 2)
-    return 1.8 + morning_peak + evening_peak
+def base_demand_profile(hour: np.ndarray, is_weekend: np.ndarray) -> np.ndarray:
+    """Typical pickups per hour: two commuter peaks on workdays, one broad peak at weekends."""
+    weekend = 2.5 + 9.0 * np.exp(-0.5 * ((hour - 14.5) / 3.5) ** 2)
+    workday = (
+        1.8
+        + 12.0 * np.exp(-0.5 * ((hour - 8.5) / 1.5) ** 2)
+        + 15.0 * np.exp(-0.5 * ((hour - 17.5) / 2.0) ** 2)
+    )
+    return np.where(is_weekend, weekend, workday)
 
 
-def generate_dummy_forecast(
-    cohort_path: Path = Path("data/cohort.csv"),
-    out_dir: Path = Path("data/processed"),
-    seed: int = 42,
-) -> None:
+def generate_dummy_forecast(start: date, days: int, seed: int = 42) -> pd.DataFrame:
     rng = np.random.default_rng(seed)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    end = start + timedelta(days=days - 1)
 
-    stations = load_cohort(cohort_path)
-    station_ids = stations["station_id"].tolist()
+    stations = pd.read_parquet(release_path("stations.parquet"), columns=["station_id", "is_cohort"])
+    station_ids = sorted(stations.loc[stations["is_cohort"], "station_id"].astype(str))
+    scale = rng.uniform(0.2, 1.5, size=len(station_ids))
 
-    # Jede Station bekommt einen eigenen Grundfaktor
-    station_scale = {
-        sid: float(rng.uniform(0.5, 1.8)) for sid in station_ids
-    }
+    # hours and forecast origin from the calendar, so DST days get 23 or 25 hours (assumption E1)
+    cal = pd.read_parquet(
+        release_path("calendar.parquet"), columns=["hour_utc", "date_local", "hour_local", "is_weekend", "origin_utc"]
+    )
+    cal["date_local"] = pd.to_datetime(cal["date_local"]).dt.date
+    cal = cal[(cal["date_local"] >= start) & (cal["date_local"] <= end)].reset_index(drop=True)
+    if cal.empty:
+        raise SystemExit(f"No calendar hours between {start} and {end}.")
 
-    # 3 Tage im Validierungsfenster; der letzte Tag bleibt ohne Ist-Werte ("Zukunft")
-    local_days = ["2025-07-14", "2025-07-15", "2025-07-16"]
-    pred_records = []
-    actual_records = []
+    profile = base_demand_profile(cal["hour_local"].to_numpy(), cal["is_weekend"].to_numpy())
+    n_hours, n_stations = len(cal), len(station_ids)
+    mean = np.outer(scale, profile)  # stations x hours
+    prediction = np.clip(mean * rng.lognormal(0.0, 0.15, size=mean.shape), 0.0, None)
 
-    for day_idx, day_str in enumerate(local_days):
-        day_start = pd.Timestamp(day_str, tz="America/New_York")
-        day_end = day_start + pd.Timedelta(days=1)
-        origin_utc = (day_start - pd.Timedelta(hours=1)).tz_convert("UTC")
+    return pd.DataFrame(
+        {
+            "station_id": np.repeat(station_ids, n_hours),
+            "target_start_utc": np.tile(pd.to_datetime(cal["hour_utc"], utc=True), n_stations),
+            "origin_utc": np.tile(pd.to_datetime(cal["origin_utc"], utc=True).dt.as_unit("us"), n_stations),
+            "target": "pickups",
+            "prediction": prediction.ravel().astype("float64"),
+            "model_version": MODEL_VERSION,
+            "data_mode": "dummy",
+            "fold": "",
+        }
+    )
 
-        utc_hours = pd.date_range(
-            day_start.tz_convert("UTC"),
-            day_end.tz_convert("UTC"),
-            freq="1h",
-            inclusive="left",
-        )
 
-        for target_utc in utc_hours:
-            target_local = target_utc.tz_convert("America/New_York")
-            is_weekend = target_local.weekday() >= 5
-            base_rate = base_demand_profile(target_local.hour, is_weekend)
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--start", type=date.fromisoformat, default=date(2025, 7, 1), help="first local day")
+    parser.add_argument("--days", type=int, default=7, help="number of local days")
+    args = parser.parse_args()
 
-            for sid in station_ids:
-                mu = base_rate * station_scale[sid]
-                pred_val = max(0.0, mu + rng.normal(0.0, 1.1))
-
-                pred_records.append(
-                    {
-                        "station_id": sid,
-                        "origin_utc": origin_utc,
-                        "target_start_utc": target_utc,
-                        "prediction": round(float(pred_val), 2),
-                        "model_version": "dummy_v0",
-                        "data_mode": "dummy_synthetic",
-                    }
-                )
-
-                if day_idx < 2:
-                    if rng.random() < 0.03:
-                        actual_records.append(
-                            {
-                                "station_id": sid,
-                                "target_start_utc": target_utc,
-                                "pickups": np.nan,
-                                "status": "missing",
-                            }
-                        )
-                    else:
-                        actual_records.append(
-                            {
-                                "station_id": sid,
-                                "target_start_utc": target_utc,
-                                "pickups": int(rng.poisson(max(0.2, mu))),
-                                "status": "observed",
-                            }
-                        )
-
-    preds_df = pd.DataFrame(pred_records)
-    actuals_df = pd.DataFrame(actual_records)
-
-    preds_df.to_parquet(out_dir / "dummy_predictions.parquet", index=False)
-    actuals_df.to_parquet(out_dir / "dummy_actuals.parquet", index=False)
-
-    print(f"Cohort stations: {len(stations)}")
-    print(f"Saved {len(preds_df)} prediction rows and {len(actuals_df)} actual rows.")
+    df = generate_dummy_forecast(args.start, args.days)
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    path = OUT_DIR / f"{MODEL_VERSION}_dummy_all.parquet"
+    df.to_parquet(path, index=False, compression="zstd")
+    print(f"{len(df):,} rows, {df['station_id'].nunique()} stations -> {path}")
 
 
 if __name__ == "__main__":
-    generate_dummy_forecast()
+    main()
