@@ -53,7 +53,7 @@ What is mine and what is the tool's: Claude chose the code structure and wrote t
 
 ## Dashboard part (Sandra Engelbrecht)
 
-I used two assistants. Gemini (Google) in a chat: it wrote the first versions of `app/dashboard.py` (map, filters, station view, 24-hour animation) and an early forecast prototype (`src/pedalpulse/train_forecast.py`, not part of the final pipeline). Claude (Anthropic) as a coding agent with read access to the repository: it switched the dashboard to the team's data (forecast files from modelling, actuals via `load_station_hours`), rebuilt the map component and added the day overview, error map and the "notable on this day" facts. I copied the code into my branch and committed it myself.
+I used two assistants. Gemini (Google) in a chat: it wrote the first versions of `app/dashboard.py` (map, filters, station view, 24-hour animation) and an early forecast prototype (`src/pedalpulse/train_forecast.py`, not part of the final pipeline). Claude (Anthropic) as a coding agent with read access to the repository: it switched the dashboard to the team's data (forecast files from modelling, actuals via `load_station_hours`), rebuilt the map component and added the day overview, error map and the "notable on this day" facts and the station clustering (`src/pedalpulse/clusters.py`). I copied the code into my branch and committed it myself.
 
 Prompt: I worked step by step in German in a running conversation, describing what the dashboard should show and pasting screenshots and error messages; the requirements came from our roadmap and the forecast contract.
 
