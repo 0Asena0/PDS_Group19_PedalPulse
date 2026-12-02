@@ -50,3 +50,23 @@ Problems found and fixed:
 - `status` marks inactive days using later days, so it is never a model input; it is only used to drop inactive hours from training and scoring. A run of inactive days that crosses a fold cut-off is still classified with later days; this is described as a known residual in the report.
 
 What is mine and what is the tool's: Claude chose the code structure and wrote the code, the tests and the text drafts. The modelling decisions, the review of every change and the responsibility for the results are mine.
+
+## Dashboard part (Sandra Engelbrecht)
+
+I used two assistants. Gemini (Google) in a chat: it wrote the first versions of `app/dashboard.py` (map, filters, station view, 24-hour animation) and an early forecast prototype (`src/pedalpulse/train_forecast.py`, not part of the final pipeline). Claude (Anthropic) as a coding agent with read access to the repository: it switched the dashboard to the team's data (forecast files from modelling, actuals via `load_station_hours`), rebuilt the map component and added the day overview, error map and the "notable on this day" facts. I copied the code into my branch and committed it myself.
+
+Prompt: I worked step by step in German in a running conversation, describing what the dashboard should show and pasting screenshots and error messages; the requirements came from our roadmap and the forecast contract.
+
+How I checked the output:
+
+- The error over the whole validation file matches the modelling results (WAPE 0.424 for all stations on fold f4).
+- Compared the numbers in the dashboard (totals per hour, MAE per day) with the values computed directly from the files for a few days.
+- Clicked through all views for several days and boroughs; the existing tests still pass after merging `main`.
+
+Problems found and fixed:
+
+- My early prototype was evaluated on the holdout period before the team decided to keep it closed. Its metrics were removed and are not used anywhere.
+- The first dashboard versions downloaded data on their own and used my prototype forecasts; they now only read the shared release files and the forecasts from modelling.
+- The first map basemap needed an API key; it now uses the same free basemap as Streamlit's built-in map.
+
+What is mine and what is the tool's: the tools wrote most of the code. The choice of views, what the dashboard should and should not show (for example no recommendations, mode always visible, never "live"), the checks and the responsibility for the result are mine.
