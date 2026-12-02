@@ -51,7 +51,8 @@ def local_day_bounds_utc(day: date) -> tuple[pd.Timestamp, pd.Timestamp]:
 def list_prediction_files() -> list[Path]:
     if not PREDICTIONS_DIR.exists():
         return []
-    return sorted(PREDICTIONS_DIR.glob("*.parquet"))
+    # real forecasts first, dummy files last
+    return sorted(PREDICTIONS_DIR.glob("*.parquet"), key=lambda f: ("_dummy_" in f.name, f.name))
 
 
 @st.cache_data
@@ -545,6 +546,96 @@ def render_error_map(per_station: pd.DataFrame, stations: pd.DataFrame, fold_lab
     st.caption(f"Each dot is one station, errors over all observed hours of {fold_label}. {legend}.")
 
 
+CLUSTER_COLORS = {
+    "Residential (morning peak)": [37, 99, 235],
+    "Workplace (evening peak)": [234, 88, 12],
+    "Mixed / leisure": [22, 163, 74],
+}
+
+
+@st.cache_data
+def load_clusters() -> tuple[pd.DataFrame, pd.DataFrame] | None:
+    clusters_path = config.PROCESSED_DIR / "station_clusters.parquet"
+    profiles_path = config.PROCESSED_DIR / "station_cluster_profiles.parquet"
+    if not (clusters_path.exists() and profiles_path.exists()):
+        return None
+    clusters = pd.read_parquet(clusters_path)
+    clusters["station_id"] = clusters["station_id"].astype(str)
+    return clusters, pd.read_parquet(profiles_path)
+
+
+def render_station_types(stations: pd.DataFrame, per_station: pd.DataFrame | None, period_label: str) -> None:
+    loaded = load_clusters()
+    if loaded is None:
+        st.info("Station types are not computed yet. Run `uv run python -m pedalpulse.clusters` once.")
+        return
+    clusters, profiles = loaded
+    df = stations.merge(clusters, on="station_id")
+    st.caption(
+        "Stations grouped by the shape of their daily pickup profile (k-means, data up to "
+        f"{config.SELECTION_CUTOFF}, so nothing from the forecast period). The groups overlap; "
+        "they are a simplification."
+    )
+
+    map_col, chart_col = st.columns([1.0, 1.2])
+    with map_col:
+        geo = df.dropna(subset=["lat", "lon"]).copy()
+        geo["color"] = geo["cluster"].map(lambda c: CLUSTER_COLORS[c] + [200])
+        st.pydeck_chart(
+            pdk.Deck(
+                layers=[pdk.Layer("ScatterplotLayer", data=geo, get_position="[lon, lat]", get_fill_color="color",
+                                  get_radius=60, radius_min_pixels=2.5, radius_max_pixels=8, pickable=True)],
+                initial_view_state=pdk.ViewState(latitude=float(geo["lat"].mean()), longitude=float(geo["lon"].mean()), zoom=10.4),
+                tooltip={"html": "<b>{station_name}</b><br/>{cluster}",
+                         "style": {"backgroundColor": "#1e293b", "color": "white", "fontSize": "12px"}},
+                map_style="light",
+            ),
+            height=430,
+        )
+    with chart_col:
+        prof = profiles.assign(day=np.where(profiles["day_off"], "Weekends and holidays", "Workdays"))
+        chart = (
+            alt.Chart(prof)
+            .mark_line(point=alt.OverlayMarkDef(size=18))
+            .encode(
+                x=alt.X("hour_local:O", title="Local hour", axis=alt.Axis(labelAngle=0, values=list(range(0, 24, 3)))),
+                y=alt.Y("share_pct:Q", title="Share of the day's pickups (%)"),
+                color=alt.Color("cluster:N", scale=alt.Scale(
+                    domain=list(CLUSTER_COLORS), range=[f"rgb({r},{g},{b})" for r, g, b in CLUSTER_COLORS.values()]
+                ), legend=alt.Legend(orient="top", title=None)),
+                tooltip=["cluster", "day", alt.Tooltip("hour_local:O", title="Hour"), alt.Tooltip("share_pct:Q", format=".1f")],
+            )
+            .properties(height=170)
+            .facet(row=alt.Row("day:N", title=None, sort=["Workdays", "Weekends and holidays"]))
+        )
+        st.altair_chart(chart, width="stretch")
+
+    table = df.groupby("cluster").agg(stations=("station_id", "size"), pickups_per_hour=("mean_pickups", "mean"))
+    if per_station is not None:
+        err = df.merge(per_station, on="station_id", suffixes=("", "_period")).groupby("cluster").agg(
+            mae=("mae", "mean"), bias=("bias", "mean"), actual_per_hour=("mean_pickups_period", "mean")
+        )
+        table = table.join(err)
+        table["mae_relative"] = table["mae"] / table["actual_per_hour"]
+    st.markdown(f"**Forecast error by station type** ({period_label})")
+    st.dataframe(
+        table.reset_index(),
+        width="stretch",
+        hide_index=True,
+        column_config={
+            "cluster": st.column_config.TextColumn("Station type"),
+            "stations": st.column_config.NumberColumn("Stations"),
+            "pickups_per_hour": st.column_config.NumberColumn("Pickups/h up to cut-off", format="%.2f"),
+            "actual_per_hour": st.column_config.NumberColumn("Pickups/h in period", format="%.2f"),
+            "mae": st.column_config.NumberColumn("MAE", format="%.2f"),
+            "bias": st.column_config.NumberColumn("Bias", format="%+.2f"),
+            "mae_relative": st.column_config.NumberColumn(
+                "MAE / pickups", format="%.2f", help="MAE divided by the mean pickups per hour, so busy and quiet groups compare"
+            ),
+        },
+    )
+
+
 def render_station_detail(
     stations: pd.DataFrame,
     day_df: pd.DataFrame,
@@ -823,8 +914,8 @@ def main() -> None:
     context_day = context_hourly[context_hourly["hour_utc"].isin(hours_utc)]
     render_notable(day_df, daily if selected_borough == "All Boroughs" else None, context_day, selected_date, names)
 
-    tab_map, tab_station, tab_errors, tab_method = st.tabs(
-        ["🗺️ Map", "📍 Station profile", "🎯 Error map", "ℹ️ Accuracy & method"]
+    tab_map, tab_station, tab_errors, tab_types, tab_method = st.tabs(
+        ["🗺️ Map", "📍 Station profile", "🎯 Error map", "🧩 Station types", "ℹ️ Accuracy & method"]
     )
 
     with tab_map:
@@ -878,6 +969,9 @@ def main() -> None:
             st.markdown("**Where is the forecast off over the whole period?**")
             fold_label = f"fold {info['fold']}" if info["fold"] else "the period"
             render_error_map(per_station, filtered_stations, fold_label)
+
+    with tab_types:
+        render_station_types(filtered_stations, per_station, f"fold {info['fold']}" if info["fold"] else "forecast period")
 
     with tab_method:
         render_method_tab(pred_file, info)
