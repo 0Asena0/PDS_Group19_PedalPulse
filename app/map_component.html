@@ -2,6 +2,8 @@
 <html>
 <head>
 <meta charset="utf-8" />
+<script src="__MAPLIBRE_SRC__"></script>
+<link href="__MAPLIBRE_CSS__" rel="stylesheet" />
 <script src="__DECK_SRC__"></script>
 <style>
   body { margin: 0; font-family: "Source Sans Pro", -apple-system, "Segoe UI", Roboto, sans-serif; background: #0b1220; }
@@ -17,6 +19,7 @@
   #clock { font-weight: 700; font-variant-numeric: tabular-nums; min-width: 48px; }
   #total { color: #94a3b8; min-width: 120px; text-align: right; font-variant-numeric: tabular-nums; }
   #legend { top: 10px; left: 10px; padding: 8px 10px; line-height: 1.5; }
+  .maplibregl-ctrl-bottom-right { bottom: 56px; }
   .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin: 0 4px 0 8px; }
   .dot:first-of-type { margin-left: 0; }
   .note { color: #94a3b8; font-size: 11px; }
@@ -82,16 +85,6 @@ slider.value = t;
 playBtn.onclick = () => { playing = !playing; playBtn.textContent = playing ? "❚❚" : "▶"; lastTs = performance.now(); };
 slider.oninput = (e) => { t = parseFloat(e.target.value); playing = false; playBtn.textContent = "▶"; };
 
-const basemap = new deck.TileLayer({
-  id: "basemap",
-  data: "https://basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png",
-  minZoom: 0, maxZoom: 19, tileSize: 256,
-  renderSubLayers: (props) => {
-    const { west, south, east, north } = props.tile.bbox;
-    return new deck.BitmapLayer(props, { data: null, image: props.data, bounds: [west, south, east, north] });
-  },
-});
-
 function bikeIcon(flow) {
   // mirror the bike when it rides to the west so it never drives backwards
   return { url: flow.lonB < flow.lonA ? D.bikeLeft : D.bikeRight, width: 48, height: 32, anchorX: 24, anchorY: 16 };
@@ -109,7 +102,7 @@ function layersAt(time, step) {
     parameters: { depthTest: false, blend: true, blendFunc: [770, 1] }, // additive: dense areas light up
     updateTriggers: { getRadius: step, getFillColor: step },
   });
-  const layers = [basemap, glow];
+  const layers = [glow];
 
   if (D.showPoints) {
     layers.push(new deck.ScatterplotLayer({
@@ -150,16 +143,24 @@ function layersAt(time, step) {
   return layers;
 }
 
-const deckgl = new deck.Deck({
-  parent: document.getElementById("map"),
-  initialViewState: { latitude: D.center[0], longitude: D.center[1], zoom: D.zoom, pitch: 0, bearing: 0 },
-  controller: true,
+// same CARTO vector basemap that Streamlit's own map uses, works without an API key
+const map = new maplibregl.Map({
+  container: "map",
+  style: D.mapStyle,
+  center: [D.center[1], D.center[0]],
+  zoom: D.zoom,
+  attributionControl: false,
+});
+map.addControl(new maplibregl.AttributionControl({ compact: true }), "bottom-right");
+const overlay = new deck.MapboxOverlay({
+  layers: [],
   getTooltip: ({ object }) => object && object.name !== undefined ? {
     html: `<b>${object.name}</b><br/>Forecast: ${weightAt(object.i, t).toFixed(1)} / h` +
           (D.a[Math.floor(t) % N_HOURS][object.i] === null ? "" : `<br/>Actual: ${D.a[Math.floor(t) % N_HOURS][object.i]}`),
     style: { backgroundColor: "#1e293b", color: "white", fontSize: "12px" },
   } : null,
 });
+map.addControl(overlay);
 
 function frame(now) {
   const dt = (now - lastTs) / 1000;
@@ -177,7 +178,7 @@ function frame(now) {
     clock.textContent = D.hours[h];
     const tot = D.totals[h] * (1 - (t - h)) + D.totals[Math.min(h + 1, N_HOURS - 1)] * (t - h);
     total.textContent = `${Math.round(tot).toLocaleString("en-US")} trips/h`;
-    deckgl.setProps({ layers: layersAt(t, step) });
+    overlay.setProps({ layers: layersAt(t, step) });
   }
   requestAnimationFrame(frame);
 }

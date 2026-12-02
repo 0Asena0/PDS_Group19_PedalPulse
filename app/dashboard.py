@@ -8,6 +8,7 @@ import altair as alt
 import duckdb
 import numpy as np
 import pandas as pd
+import pydeck as pdk
 import streamlit as st
 import streamlit.components.v1 as components
 
@@ -198,6 +199,38 @@ def compute_file_metrics(path: str, fold: str) -> dict | None:
     }
 
 
+@st.cache_data
+def compute_period_errors(path: str, fold: str) -> tuple[pd.DataFrame, pd.DataFrame] | None:
+    """Errors of the whole forecast file per local day and per station (observed hours only)."""
+    split = "holdout" if fold == "test" else "dev"
+    if not split_available(split):
+        return None
+    joined = f"""
+        SELECT s.station_id, s.date_local, p.prediction, s.pickups
+        FROM read_parquet('{path}') p
+        JOIN read_parquet('{release_path(SPLITS[split])}') s
+          ON s.station_id = p.station_id AND s.hour_utc = p.target_start_utc
+        WHERE p.target = 'pickups' AND s.status = 'observed'
+    """
+    with duckdb.connect() as con:
+        con.execute("SET enable_progress_bar = false")
+        daily = con.execute(f"""
+            SELECT date_local, avg(abs(prediction - pickups)) AS mae, avg(prediction - pickups) AS bias,
+                   sum(prediction) AS forecast, sum(pickups) AS actual
+            FROM ({joined}) GROUP BY date_local ORDER BY date_local
+        """).df()
+        per_station = con.execute(f"""
+            SELECT station_id, avg(abs(prediction - pickups)) AS mae, avg(prediction - pickups) AS bias,
+                   avg(pickups) AS mean_pickups, count(*) AS hours
+            FROM ({joined}) GROUP BY station_id
+        """).df()
+    if daily.empty:
+        return None
+    daily["date_local"] = pd.to_datetime(daily["date_local"]).dt.date
+    per_station["station_id"] = per_station["station_id"].astype(str)
+    return daily, per_station
+
+
 def build_bike_flows(cur_df: pd.DataFrame, next_pred: pd.Series, max_flows: int = 10) -> list[dict]:
     """Pairs for the bike illustration: stations whose forecast drops in the next hour -> nearby stations where it rises.
 
@@ -245,6 +278,9 @@ def _bike_svg(mirror: bool) -> str:
 
 MAP_TEMPLATE = Path(__file__).with_name("map_component.html")
 DECK_GL_URL = "https://unpkg.com/deck.gl@8.9.33/dist.min.js"
+MAPLIBRE_URL = "https://unpkg.com/maplibre-gl@3.6.2/dist/maplibre-gl.js"
+MAPLIBRE_CSS = "https://unpkg.com/maplibre-gl@3.6.2/dist/maplibre-gl.css"
+MAP_STYLE = "https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json"
 
 
 def render_map(
@@ -293,12 +329,15 @@ def render_map(
         "zoom": zoom,
         "showFlows": show_flows,
         "showPoints": show_points,
+        "mapStyle": MAP_STYLE,
         "bikeRight": _bike_svg(mirror=False),
         "bikeLeft": _bike_svg(mirror=True),
     }
     html = (
         MAP_TEMPLATE.read_text(encoding="utf-8")
         .replace("__DECK_SRC__", DECK_GL_URL)
+        .replace("__MAPLIBRE_SRC__", MAPLIBRE_URL)
+        .replace("__MAPLIBRE_CSS__", MAPLIBRE_CSS)
         .replace("__HEIGHT__", str(height))
         .replace("__PAYLOAD__", json.dumps(payload))
     )
@@ -354,87 +393,156 @@ def render_method_tab(pred_file: str, info: dict) -> None:
                     },
                 ]
             )
-            st.dataframe(bench_df, use_container_width=True, hide_index=True)
+            st.dataframe(bench_df, width="stretch", hide_index=True)
             st.caption(
                 f"The % compares both on the {m['n_common']:,} hours where the baseline exists "
                 f"(model MAE there: {m['mae_common']:.3f})."
             )
 
 
-def render_citywide_day_curve(
-    day_df: pd.DataFrame,
-    selected_date: object,
-    selected_hour: int,
-    selected_borough: str,
-) -> None:
+def render_citywide_day_curve(day_df: pd.DataFrame, selected_date: object, selected_borough: str) -> None:
     if day_df.empty:
         return
+    hourly = day_df.groupby("local_hour").agg(
+        forecast=("prediction", "sum"),
+        actual=("pickups", lambda s: s.sum() if s.notna().any() else np.nan),
+        baseline=("baseline_prediction", lambda s: s.sum() if s.notna().any() else np.nan),
+    ).reset_index()
+    names = {"forecast": "ML forecast", "actual": "Actual", "baseline": "7-day baseline"}
+    long_df = hourly.melt(id_vars="local_hour", var_name="series", value_name="trips").dropna()
+    long_df["series"] = long_df["series"].map(names)
 
-    hourly = (
-        day_df.groupby("local_hour", as_index=False)
-        .agg(
-            ML_Forecast=("prediction", "sum"),
-            Actual=("pickups", lambda s: s.sum() if s.notna().any() else np.nan),
-            Baseline_7d=("baseline_prediction", "sum")
-            if "baseline_prediction" in day_df.columns
-            else ("prediction", lambda _: np.nan),
-        )
-        .sort_values("local_hour")
-    )
-    hourly["Hour"] = hourly["local_hour"].apply(lambda h: f"{h:02d}:00")
-
-    val_cols = ["ML_Forecast"]
-    label_map = {"ML_Forecast": "ML Forecast", "Actual": "Actual", "Baseline_7d": "7-Day Baseline"}
-    domain = ["ML Forecast"]
-    colors = ["#2563eb"]
-
-    if hourly["Actual"].notna().any():
-        val_cols.append("Actual")
-        domain.append("Actual")
-        colors.append("#16a34a")
-    if hourly["Baseline_7d"].notna().any():
-        val_cols.append("Baseline_7d")
-        domain.append("7-Day Baseline")
-        colors.append("#94a3b8")
-
-    long_df = hourly[["local_hour", "Hour"] + val_cols].melt(
-        id_vars=["local_hour", "Hour"],
-        value_vars=val_cols,
-        var_name="Series",
-        value_name="Trips",
-    )
-    long_df["Series"] = long_df["Series"].map(label_map)
-
-    lines = (
+    chart = (
         alt.Chart(long_df)
         .mark_line(point=True)
         .encode(
-            x=alt.X("local_hour:O", title="Hour of Day (NYC Local Time)"),
-            y=alt.Y("Trips:Q", title="Total Trips / Hour"),
+            x=alt.X("local_hour:O", title="Hour of day (NYC local time)", axis=alt.Axis(labelAngle=0)),
+            y=alt.Y("trips:Q", title="Pickups per hour", axis=alt.Axis(format=",.0f", tickCount=5)),
             color=alt.Color(
-                "Series:N",
-                scale=alt.Scale(domain=domain, range=colors),
+                "series:N",
+                scale=alt.Scale(domain=list(names.values()), range=["#2563eb", "#16a34a", "#94a3b8"]),
                 legend=alt.Legend(orient="top", title=None),
             ),
-            strokeDash=alt.condition(
-                alt.datum.Series == "7-Day Baseline",
-                alt.value([5, 4]),
-                alt.value([0]),
-            ),
-            tooltip=["Hour", "Series", alt.Tooltip("Trips:Q", format=",.0f")],
+            strokeDash=alt.condition(alt.datum.series == "7-day baseline", alt.value([5, 4]), alt.value([0])),
+            tooltip=[alt.Tooltip("local_hour:O", title="Hour"), "series", alt.Tooltip("trips:Q", format=",.0f")],
         )
+        .properties(height=300)
     )
+    st.markdown(f"**Pickups per hour – {selected_borough}, {selected_date}**")
+    st.altair_chart(chart, width="stretch")
 
-    cursor_df = pd.DataFrame({"local_hour": [selected_hour], "label": [f"{selected_hour:02d}:00"]})
-    cursor_rule = (
-        alt.Chart(cursor_df)
-        .mark_rule(color="#ef4444", strokeWidth=2.5, strokeDash=[4, 3])
-        .encode(x=alt.X("local_hour:O"))
+
+def _open_picked_day() -> None:
+    picked = st.session_state["day_strip"]["selection"].get("day_pick", [])
+    if picked and picked[0].get("day"):
+        st.session_state["selected_date"] = date.fromisoformat(picked[0]["day"])
+
+
+def render_day_strip(daily: pd.DataFrame, selected_date: date) -> None:
+    """MAE per day over the whole period; clicking a bar opens that day."""
+    df = daily.assign(day=pd.to_datetime(daily["date_local"]).dt.strftime("%Y-%m-%d"))
+    df["selected"] = df["date_local"] == selected_date
+    pick = alt.selection_point(name="day_pick", fields=["day"], on="click")
+    chart = (
+        alt.Chart(df)
+        .mark_bar()
+        .encode(
+            x=alt.X("day:O", title=None, axis=alt.Axis(labelAngle=0, labelExpr="slice(datum.value, 5)", labelOverlap=True)),
+            y=alt.Y("mae:Q", title="MAE"),
+            color=alt.condition(alt.datum.selected, alt.value("#ea580c"), alt.value("#94a3b8")),
+            tooltip=[
+                alt.Tooltip("day:O", title="Day"),
+                alt.Tooltip("mae:Q", title="MAE", format=".2f"),
+                alt.Tooltip("bias:Q", title="Bias", format="+.2f"),
+                alt.Tooltip("actual:Q", title="Pickups", format=",.0f"),
+            ],
+        )
+        .add_params(pick)
+        .properties(height=110)
     )
+    st.caption("Error per day over the whole period – click a bar to open that day")
+    st.altair_chart(chart, width="stretch", on_select=_open_picked_day, selection_mode="day_pick", key="day_strip")
 
-    with st.container(border=True):
-        st.markdown(f"**24-Hour Demand Curve – {selected_borough} ({selected_date})**")
-        st.altair_chart((lines + cursor_rule).properties(height=185), use_container_width=True)
+
+def render_notable(
+    day_df: pd.DataFrame, daily: pd.DataFrame | None, context_day: pd.DataFrame, selected_date: date, names: dict
+) -> None:
+    """A few facts computed from the data, no interpretation added."""
+    facts = []
+    obs = day_df[day_df["pickups"].notna()]
+    if not obs.empty:
+        hourly = obs.groupby("local_hour").agg(forecast=("prediction", "sum"), actual=("pickups", "sum"))
+        hourly["diff"] = hourly["forecast"] - hourly["actual"]
+        total_diff = hourly["forecast"].sum() / hourly["actual"].sum() - 1 if hourly["actual"].sum() else np.nan
+        if pd.notna(total_diff):
+            facts.append(f"Over the whole day the forecast is **{total_diff:+.0%}** {'above' if total_diff >= 0 else 'below'} the actual pickups.")
+        worst = hourly["diff"].abs().idxmax()
+        d = hourly.loc[worst, "diff"]
+        facts.append(
+            f"Largest miss at **{worst:02d}:00**: forecast {hourly.loc[worst, 'forecast']:,.0f} vs. actual "
+            f"{hourly.loc[worst, 'actual']:,.0f} pickups ({'over' if d > 0 else 'under'}estimated by {abs(d):,.0f})."
+        )
+        st_err = obs.assign(err=(obs["prediction"] - obs["pickups"]).abs()).groupby("station_id")["err"].sum()
+        facts.append(
+            f"Station with the largest error: **{names.get(st_err.idxmax(), st_err.idxmax())}** "
+            f"({st_err.max():.0f} pickups off, summed over the day)."
+        )
+    if daily is not None and selected_date in set(daily["date_local"]):
+        mae = float(daily.loc[daily["date_local"] == selected_date, "mae"].iloc[0])
+        rank = int((daily["mae"] > mae).sum()) + 1
+        facts.append(f"Day MAE {mae:.2f}: rank **{rank} of {len(daily)}** days (1 = worst), period median {daily['mae'].median():.2f}.")
+    if not context_day.empty:
+        rain = context_day["precipitation"].sum()
+        tmax = context_day["temperature_2m"].max()
+        holiday = context_day.loc[context_day["is_holiday"], "holiday_name"].dropna()
+        weather = f"Weather forecast for the day: up to {tmax:.0f} °C, {rain:.1f} mm rain in total"
+        if len(holiday):
+            weather += f", holiday: {holiday.iloc[0]}"
+        facts.append(weather + ".")
+    if facts:
+        with st.container(border=True):
+            st.markdown("**Notable on this day**")
+            st.markdown("\n".join(f"- {f}" for f in facts))
+
+
+def render_error_map(per_station: pd.DataFrame, stations: pd.DataFrame, fold_label: str) -> None:
+    df = stations.merge(per_station, on="station_id").dropna(subset=["lat", "lon"])
+    measure = st.radio("Colour by", ["Bias (forecast − actual)", "MAE"], horizontal=True, key="error_measure")
+    if measure == "MAE":
+        top = max(float(df["mae"].quantile(0.95)), 0.1)
+        share = (df["mae"] / top).clip(0, 1)
+        df["color"] = [[int(254 - 40 * v), int(224 - 180 * v), int(144 - 105 * v), 210] for v in share]
+        legend = f"light = small error, dark red = MAE ≥ {top:.1f}"
+    else:
+        top = max(float(df["bias"].abs().quantile(0.95)), 0.1)
+        share = (df["bias"] / top).clip(-1, 1)
+        # blue = forecast too low, red = forecast too high
+        df["color"] = [
+            [int(240 + 15 * v), int(240 - 190 * v), int(240 - 200 * v), 210] if v >= 0
+            else [int(240 + 200 * v), int(240 + 110 * v), int(240 + 15 * v), 210]
+            for v in share
+        ]
+        legend = f"blue = forecast too low, red = forecast too high (scale ±{top:.1f} pickups/h)"
+    df["mae_txt"] = df["mae"].map("{:.2f}".format)
+    df["bias_txt"] = df["bias"].map("{:+.2f}".format)
+    df["mean_txt"] = df["mean_pickups"].map("{:.1f}".format)
+    layer = pdk.Layer(
+        "ScatterplotLayer", data=df, get_position="[lon, lat]", get_fill_color="color",
+        get_radius=60, radius_min_pixels=2.5, radius_max_pixels=9, pickable=True,
+    )
+    st.pydeck_chart(
+        pdk.Deck(
+            layers=[layer],
+            initial_view_state=pdk.ViewState(latitude=float(df["lat"].mean()), longitude=float(df["lon"].mean()), zoom=10.6),
+            tooltip={
+                "html": "<b>{station_name}</b><br/>MAE {mae_txt} · bias {bias_txt}<br/>mean {mean_txt} pickups/h",
+                "style": {"backgroundColor": "#1e293b", "color": "white", "fontSize": "12px"},
+            },
+            map_style="light",
+        ),
+        height=460,
+    )
+    st.caption(f"Each dot is one station, errors over all observed hours of {fold_label}. {legend}.")
 
 
 def render_station_detail(
@@ -442,8 +550,8 @@ def render_station_detail(
     day_df: pd.DataFrame,
     selected_date: object,
     selected_borough: str,
+    per_station: pd.DataFrame | None = None,
 ) -> None:
-
     day_totals = (
         day_df.groupby("station_id", as_index=False)["prediction"]
         .sum()
@@ -491,24 +599,22 @@ def render_station_detail(
     observed_df = st_day[st_day["pickups"].notna()]
     missing_hours = int(st_day["status"].isin(["inactive", "dst_repeat"]).sum())
 
-    c1, c2, c3, c4 = st.columns(4)
-    with c1.container(border=True):
-        st.metric("Daily Forecast", f"{st_day['prediction'].sum():.1f} trips")
-    with c2.container(border=True):
-        if not observed_df.empty:
-            st.metric("Daily Actual", f"{int(observed_df['pickups'].sum())} trips")
-        else:
-            st.metric("Daily Actual", "n/a")
-    with c3.container(border=True):
-        st.metric(
-            "MAE (Avg Error/h)",
-            f"{observed_df['abs_error'].mean():.2f}" if not observed_df.empty else "–",
-        )
-    with c4.container(border=True):
-        st.metric(
-            "Bias (Forecast − Actual)",
-            f"{observed_df['error'].mean():+.2f}" if not observed_df.empty else "–",
-        )
+    period = None
+    if per_station is not None:
+        match = per_station[per_station["station_id"] == selected_sid]
+        period = match.iloc[0] if not match.empty else None
+
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("Forecast this day", f"{st_day['prediction'].sum():.0f} pickups")
+    c2.metric("Actual this day", f"{int(observed_df['pickups'].sum())} pickups" if not observed_df.empty else "–")
+    c3.metric("MAE this day", f"{observed_df['abs_error'].mean():.2f}" if not observed_df.empty else "–")
+    c4.metric("Bias this day", f"{observed_df['error'].mean():+.2f}" if not observed_df.empty else "–")
+    c5.metric(
+        "MAE whole period",
+        f"{period['mae']:.2f}" if period is not None else "–",
+        help="Mean absolute error of this station over all observed hours of the forecast file"
+        + (f"; bias {period['bias']:+.2f}, mean {period['mean_pickups']:.1f} pickups/h" if period is not None else ""),
+    )
 
     if observed_df.empty:
         st.info(
@@ -565,7 +671,7 @@ def render_station_detail(
                 )
                 .properties(height=310)
             )
-            st.altair_chart(line_chart, use_container_width=True)
+            st.altair_chart(line_chart, width="stretch")
 
         with col_right:
             st.markdown("**Hourly Error (Forecast − Actual)**")
@@ -593,7 +699,7 @@ def render_station_detail(
                     )
                 )
                 zero_rule = alt.Chart(pd.DataFrame({"y": [0]})).mark_rule(color="#64748b").encode(y="y:Q")
-                st.altair_chart((bars + zero_rule).properties(height=310), use_container_width=True)
+                st.altair_chart((bars + zero_rule).properties(height=310), width="stretch")
 
     with tab_table:
         export_cols = ["Hour", "prediction", "pickups", "error", "status"]
@@ -608,7 +714,7 @@ def render_station_detail(
             rename_cols["baseline_prediction"] = "Baseline_7d"
 
         table_df = st_day[export_cols].rename(columns=rename_cols)
-        st.dataframe(table_df, use_container_width=True, hide_index=True)
+        st.dataframe(table_df, width="stretch", hide_index=True)
 
         csv_bytes = table_df.to_csv(index=False).encode("utf-8")
         st.download_button(
@@ -640,47 +746,40 @@ def main() -> None:
     # sidebar: what to look at
     st.sidebar.header("Selection")
     pred_file = st.sidebar.selectbox(
-        "Forecast file",
-        options=[str(f) for f in pred_files],
-        format_func=lambda f: Path(f).stem,
+        "Forecast file", options=[str(f) for f in pred_files], format_func=lambda f: Path(f).stem
     )
     info = read_file_info(pred_file)
     data_mode = info["data_mode"]
     model_version = info["model_version"]
-
-    selected_date = st.sidebar.selectbox("Day (NYC local time)", info["dates"], index=0)
-    with st.spinner("Loading forecasts and actuals..."):
-        day_df_all = load_forecasts(pred_file, selected_date)
-    if day_df_all.empty:
-        st.warning("No forecasts for this date.")
-        st.stop()
-    available_hours = sorted(day_df_all["local_hour"].unique())
-
-    selected_hour = st.sidebar.select_slider(
-        "Hour",
-        options=available_hours,
-        value=available_hours[min(8, len(available_hours) - 1)],
-        format_func=lambda h: f"{h:02d}:00",
-    )
+    if st.session_state.get("selected_date") not in info["dates"]:
+        st.session_state["selected_date"] = info["dates"][0]
+    selected_date = st.sidebar.selectbox("Day (NYC local time)", info["dates"], key="selected_date")
     borough_options = ["All Boroughs"] + sorted(b for b in stations["borough"].unique() if b != "Unknown")
     selected_borough = st.sidebar.selectbox("Borough", borough_options, index=0)
-
     with st.sidebar.expander("Map options"):
         show_points = st.checkbox("Show station points", value=False)
-        show_bike_flows = st.checkbox("Show bike animation 🚲", value=True)
-
+        show_bike_flows = st.checkbox("Show bike animation 🚲", value=False)
     st.sidebar.divider()
     st.sidebar.caption(
         f"Model `{model_version}` · mode `{data_mode}`" + (f" · fold `{info['fold']}`" if info["fold"] else "")
         + f"\n\n{len(stations):,} cohort stations · data `{config.DATA_VERSION}`"
     )
 
+    with st.spinner("Loading forecasts and actuals..."):
+        day_df_all = load_forecasts(pred_file, selected_date)
+        period = None if data_mode == "dummy" else compute_period_errors(pred_file, info["fold"])
+    if day_df_all.empty:
+        st.warning("No forecasts for this date.")
+        st.stop()
+    daily, per_station = period if period is not None else (None, None)
+
     if selected_borough == "All Boroughs":
         filtered_stations = stations
     else:
         filtered_stations = stations[stations["borough"] == selected_borough]
     day_df = day_df_all[day_df_all["station_id"].isin(set(filtered_stations["station_id"]))]
-    hour_df = day_df[day_df["local_hour"] == selected_hour]
+    available_hours = sorted(day_df_all["local_hour"].unique())
+    names = dict(zip(stations["station_id"], stations["station_name"]))
 
     # header
     st.title("PedalPulse – Hourly Citi Bike Demand")
@@ -691,43 +790,42 @@ def main() -> None:
     }.get(data_mode, f"Mode `{data_mode}`")
     (st.warning if data_mode == "dummy" else st.info)(mode_text)
 
-    target_utc = hour_df["target_start_utc"].iloc[0]
-    target_local = target_utc.tz_convert(LOCAL_TZ)
-    origin_local = hour_df["origin_utc"].iloc[0].tz_convert(LOCAL_TZ)
-    context = [f"{WEEKDAYS_EN[target_local.weekday()]}, {target_local.strftime('%Y-%m-%d %H:%M %Z')}"]
-    ctx = context_hourly[context_hourly["hour_utc"] == target_utc]
-    if not ctx.empty:
-        row = ctx.iloc[0]
-        if bool(row["is_holiday"]) and pd.notna(row["holiday_name"]):
-            context.append(str(row["holiday_name"]))
-        if pd.notna(row["temperature_2m"]):
-            context.append(
-                f"weather forecast {row['temperature_2m']:.0f} °C, {row['precipitation']:.1f} mm, "
-                f"{row['wind_speed_10m']:.0f} km/h wind"
-            )
-    context.append(f"forecast made {origin_local.strftime('%Y-%m-%d %H:%M')}")
-    st.caption(" · ".join(context))
+    origin_local = day_df_all["origin_utc"].iloc[0].tz_convert(LOCAL_TZ)
+    st.caption(
+        f"{WEEKDAYS_EN[selected_date.weekday()]}, {selected_date} · {selected_borough} · "
+        f"forecast made {origin_local.strftime('%Y-%m-%d %H:%M %Z')}"
+    )
     if (day_df_all["status"] == "no_actuals").all():
         st.caption(
             f"Actuals for this day are not downloaded (`{SPLITS[split_for_day(selected_date)]}` "
             "missing in `data/release/`), so only forecasts are shown."
         )
 
-    # KPIs for the selected hour
-    obs_hour = hour_df[hour_df["pickups"].notna()]
-    total_pred = float(hour_df["prediction"].sum())
-    total_actual = float(obs_hour["pickups"].sum()) if not obs_hour.empty else None
-    hour_mae = float((obs_hour["prediction"] - obs_hour["pickups"]).abs().mean()) if not obs_hour.empty else None
-    day_obs = day_df[day_df["pickups"].notna()]
-    day_mae = float((day_obs["prediction"] - day_obs["pickups"]).abs().mean()) if not day_obs.empty else None
-
+    # KPIs for the whole day
+    obs = day_df[day_df["pickups"].notna()]
     k1, k2, k3, k4 = st.columns(4)
-    k1.metric(f"Forecast at {selected_hour:02d}:00", f"{total_pred:,.0f} trips")
-    k2.metric(f"Actual at {selected_hour:02d}:00", f"{total_actual:,.0f} trips" if total_actual is not None else "–")
-    k3.metric("MAE this hour", f"{hour_mae:.2f}" if hour_mae is not None else "–", help="Mean absolute error per station")
-    k4.metric("MAE whole day", f"{day_mae:.2f}" if day_mae is not None else "–", help="Mean absolute error per station and hour")
+    k1.metric("Forecast this day", f"{day_df['prediction'].sum():,.0f} pickups")
+    k2.metric("Actual this day", f"{obs['pickups'].sum():,.0f} pickups" if not obs.empty else "–")
+    k3.metric(
+        "MAE this day",
+        f"{(obs['prediction'] - obs['pickups']).abs().mean():.2f}" if not obs.empty else "–",
+        help="Mean absolute error per station and hour (observed hours only)",
+    )
+    k4.metric(
+        "Bias this day",
+        f"{(obs['prediction'] - obs['pickups']).mean():+.2f}" if not obs.empty else "–",
+        help="Mean of forecast − actual; positive means the forecast was too high",
+    )
 
-    tab_map, tab_station, tab_method = st.tabs(["🗺️ Map", "📍 Station profile", "ℹ️ Accuracy & method"])
+    if daily is not None:
+        render_day_strip(daily, selected_date)
+    hours_utc = set(day_df_all["target_start_utc"])
+    context_day = context_hourly[context_hourly["hour_utc"].isin(hours_utc)]
+    render_notable(day_df, daily if selected_borough == "All Boroughs" else None, context_day, selected_date, names)
+
+    tab_map, tab_station, tab_errors, tab_method = st.tabs(
+        ["🗺️ Map", "📍 Station profile", "🎯 Error map", "ℹ️ Accuracy & method"]
+    )
 
     with tab_map:
         map_col, top_col = st.columns([2.0, 1.15])
@@ -737,39 +835,49 @@ def main() -> None:
                 map_stations,
                 day_df,
                 available_hours,
-                start_hour=selected_hour,
+                start_hour=available_hours[min(8, len(available_hours) - 1)],
                 show_flows=show_bike_flows,
                 show_points=show_points,
                 zoom=10.8 if selected_borough == "All Boroughs" else 12.0,
             )
             n_missing = len(filtered_stations) - len(map_stations)
             st.caption(
-                "Press ▶ in the map to play the day. The numbers above and the table follow the hour in the sidebar."
+                "Move the slider or press ▶ in the map to go through the day."
                 + (f" {n_missing} stations have no coordinates and are not on the map." if n_missing else "")
             )
         with top_col:
-            st.markdown(f"**Top 10 stations at {selected_hour:02d}:00**")
+            st.markdown("**Top 10 stations this day**")
             top_df = (
-                hour_df.merge(filtered_stations[["station_id", "station_name"]], on="station_id")
-                [["station_name", "prediction", "pickups"]]
+                day_df.groupby("station_id")
+                .agg(prediction=("prediction", "sum"), pickups=("pickups", lambda s: s.sum() if s.notna().any() else np.nan))
+                .reset_index()
+                .assign(station_name=lambda d: d["station_id"].map(names))
                 .sort_values("prediction", ascending=False)
-                .head(10)
+                .head(10)[["station_name", "prediction", "pickups"]]
             )
             st.dataframe(
                 top_df,
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
                 height=387,
                 column_config={
                     "station_name": st.column_config.TextColumn("Station"),
-                    "prediction": st.column_config.NumberColumn("Forecast", format="%.1f", width="small"),
-                    "pickups": st.column_config.NumberColumn("Actual", format="%d", width="small"),
+                    "prediction": st.column_config.NumberColumn("Forecast", format="%.0f"),
+                    "pickups": st.column_config.NumberColumn("Actual", format="%.0f"),
                 },
             )
-        render_citywide_day_curve(day_df, selected_date, selected_hour, selected_borough)
+        render_citywide_day_curve(day_df, selected_date, selected_borough)
 
     with tab_station:
-        render_station_detail(filtered_stations, day_df, selected_date, selected_borough)
+        render_station_detail(filtered_stations, day_df, selected_date, selected_borough, per_station)
+
+    with tab_errors:
+        if per_station is None:
+            st.info("No error map without actuals (dummy forecasts or station-hour file not downloaded).")
+        else:
+            st.markdown("**Where is the forecast off over the whole period?**")
+            fold_label = f"fold {info['fold']}" if info["fold"] else "the period"
+            render_error_map(per_station, filtered_stations, fold_label)
 
     with tab_method:
         render_method_tab(pred_file, info)
