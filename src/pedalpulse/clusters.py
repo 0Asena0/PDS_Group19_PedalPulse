@@ -10,7 +10,7 @@ off low-volume stations. The silhouette score is low for every k (0.12 to 0.29),
 continuum and the clusters are a simplification.
 
 Writes data/processed/station_clusters.parquet, data/processed/station_cluster_profiles.parquet and
-reports/figures/07_station_clusters.png.
+reports/figures/14_station_clusters.png.
 
 Usage: uv run python -m pedalpulse.clusters
 """
@@ -33,7 +33,7 @@ N_CLUSTERS = 3
 SEED = 19
 CLUSTERS_PATH = config.PROCESSED_DIR / "station_clusters.parquet"
 PROFILES_PATH = config.PROCESSED_DIR / "station_cluster_profiles.parquet"
-FIGURE_PATH = config.FIGURES_DIR / "07_station_clusters.png"
+FIGURE_PATH = config.FIGURES_DIR / "14_station_clusters.png"
 COLORS = {"Residential (morning peak)": "#2563eb", "Workplace (evening peak)": "#ea580c", "Mixed / leisure": "#16a34a"}
 
 
@@ -89,7 +89,8 @@ def build_clusters() -> tuple[pd.DataFrame, pd.DataFrame]:
     per_day = pd.concat(
         {d: profiles[d].div(profiles[d].sum(axis=1).replace(0, np.nan), axis=0) for d in (False, True)}, axis=1
     ).fillna(0.0)
-    long = (per_day * 100).assign(cluster=clusters["cluster"].to_numpy()).groupby("cluster").mean()
+    long = (per_day * 100).groupby(clusters["cluster"].to_numpy()).mean()
+    long.index.name = "cluster"
     cluster_profiles = long.stack([0, 1], future_stack=True).rename("share_pct").reset_index()
     cluster_profiles.columns = ["cluster", "day_off", "hour_local", "share_pct"]
     return clusters, cluster_profiles
