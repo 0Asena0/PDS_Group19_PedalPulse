@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<script src="__DECK_SRC__"></script>
+<style>
+  body { margin: 0; font-family: "Source Sans Pro", -apple-system, "Segoe UI", Roboto, sans-serif; background: #0b1220; }
+  #wrap { position: relative; width: 100%; height: __HEIGHT__px; border-radius: 8px; overflow: hidden; }
+  #map { position: absolute; inset: 0; }
+  .panel {
+    position: absolute; z-index: 5; background: rgba(15, 23, 42, 0.82); color: #e2e8f0;
+    border: 1px solid rgba(148, 163, 184, 0.2); border-radius: 8px; font-size: 13px;
+  }
+  #controls { left: 10px; right: 10px; bottom: 10px; display: flex; align-items: center; gap: 12px; padding: 8px 12px; }
+  #play { background: #ea580c; color: white; border: 0; border-radius: 6px; width: 34px; height: 28px; cursor: pointer; font-size: 14px; }
+  #slider { flex: 1; accent-color: #ea580c; }
+  #clock { font-weight: 700; font-variant-numeric: tabular-nums; min-width: 48px; }
+  #total { color: #94a3b8; min-width: 120px; text-align: right; font-variant-numeric: tabular-nums; }
+  #legend { top: 10px; left: 10px; padding: 8px 10px; line-height: 1.5; }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin: 0 4px 0 8px; }
+  .dot:first-of-type { margin-left: 0; }
+  .note { color: #94a3b8; font-size: 11px; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="map"></div>
+  <div id="legend" class="panel">
+    <div><b>Forecast pickups / hour</b></div>
+    <div id="legend-items"></div>
+    <div id="flow-note" class="note"></div>
+  </div>
+  <div id="controls" class="panel">
+    <button id="play" title="Play / pause">▶</button>
+    <span id="clock">00:00</span>
+    <input id="slider" type="range" min="0" step="0.01" value="0" />
+    <span id="total"></span>
+  </div>
+</div>
+<script>
+const D = __PAYLOAD__;
+const N_HOURS = D.hours.length;
+const BREAKS = [2, 6, 12, 20];
+const COLORS = [[65, 182, 196], [44, 127, 184], [253, 174, 97], [244, 109, 67], [215, 48, 39]];
+const SECONDS_PER_HOUR = 1.2;
+
+// legend
+const labels = ["< 2", "2–6", "6–12", "12–20", "≥ 20"];
+document.getElementById("legend-items").innerHTML = labels.map((l, i) =>
+  `<span class="dot" style="background:rgb(${COLORS[i].join(",")})"></span>${l}`).join("");
+if (D.showFlows) {
+  document.getElementById("flow-note").textContent =
+    "🚲 illustration: bikes ride from stations where demand drops to stations where it rises (not real trips)";
+}
+
+function colorFor(w) {
+  let i = 0;
+  while (i < BREAKS.length && w >= BREAKS[i]) i++;
+  return COLORS[i];
+}
+
+// weight of station i at fractional time t (linear blend between two hours)
+function weightAt(i, t) {
+  const h0 = Math.floor(t) % N_HOURS;
+  const h1 = Math.min(h0 + 1, N_HOURS - 1);
+  const a = t - Math.floor(t);
+  return D.w[h0][i] * (1 - a) + D.w[h1][i] * a;
+}
+
+const stations = D.st.map((s, i) => ({ i, lon: s[0], lat: s[1], name: s[2] }));
+let t = D.startIdx;
+let playing = false;
+let lastTs = performance.now();
+let lastStep = -1;
+
+const slider = document.getElementById("slider");
+const playBtn = document.getElementById("play");
+const clock = document.getElementById("clock");
+const total = document.getElementById("total");
+slider.max = N_HOURS - 1;
+slider.value = t;
+playBtn.onclick = () => { playing = !playing; playBtn.textContent = playing ? "❚❚" : "▶"; lastTs = performance.now(); };
+slider.oninput = (e) => { t = parseFloat(e.target.value); playing = false; playBtn.textContent = "▶"; };
+
+const basemap = new deck.TileLayer({
+  id: "basemap",
+  data: "https://basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png",
+  minZoom: 0, maxZoom: 19, tileSize: 256,
+  renderSubLayers: (props) => {
+    const { west, south, east, north } = props.tile.bbox;
+    return new deck.BitmapLayer(props, { data: null, image: props.data, bounds: [west, south, east, north] });
+  },
+});
+
+function bikeIcon(flow) {
+  // mirror the bike when it rides to the west so it never drives backwards
+  return { url: flow.lonB < flow.lonA ? D.bikeLeft : D.bikeRight, width: 48, height: 32, anchorX: 24, anchorY: 16 };
+}
+
+function layersAt(time, step) {
+  const glow = new deck.ScatterplotLayer({
+    id: "glow",
+    data: stations,
+    getPosition: (d) => [d.lon, d.lat],
+    getRadius: (d) => 30 + 38 * Math.sqrt(weightAt(d.i, time)),
+    getFillColor: (d) => { const w = weightAt(d.i, time); return [...colorFor(w), Math.min(25 + 5 * w, 85)]; },
+    radiusUnits: "meters",
+    radiusMinPixels: 1,
+    parameters: { depthTest: false, blend: true, blendFunc: [770, 1] }, // additive: dense areas light up
+    updateTriggers: { getRadius: step, getFillColor: step },
+  });
+  const layers = [basemap, glow];
+
+  if (D.showPoints) {
+    layers.push(new deck.ScatterplotLayer({
+      id: "stations",
+      data: stations,
+      pickable: true,
+      getPosition: (d) => [d.lon, d.lat],
+      getRadius: 28,
+      radiusMinPixels: 1.5,
+      radiusMaxPixels: 6,
+      getFillColor: (d) => [...colorFor(weightAt(d.i, time)), 230],
+      updateTriggers: { getFillColor: step },
+    }));
+  }
+
+  if (D.showFlows) {
+    const h = Math.floor(time) % N_HOURS;
+    const flows = D.flows[h];
+    const p = time - Math.floor(time); // progress of the ride within the hour
+    layers.push(new deck.LineLayer({
+      id: "routes",
+      data: flows,
+      getSourcePosition: (f) => [f.lonA, f.latA],
+      getTargetPosition: (f) => [f.lonB, f.latB],
+      getColor: [251, 146, 60, 70],
+      getWidth: 1.5,
+    }));
+    layers.push(new deck.IconLayer({
+      id: "bikes",
+      data: flows,
+      getPosition: (f) => [f.lonA + p * (f.lonB - f.lonA), f.latA + p * (f.latB - f.latA)],
+      getIcon: bikeIcon,
+      getSize: 22,
+      sizeUnits: "pixels",
+      updateTriggers: { getPosition: step },
+    }));
+  }
+  return layers;
+}
+
+const deckgl = new deck.Deck({
+  parent: document.getElementById("map"),
+  initialViewState: { latitude: D.center[0], longitude: D.center[1], zoom: D.zoom, pitch: 0, bearing: 0 },
+  controller: true,
+  getTooltip: ({ object }) => object && object.name !== undefined ? {
+    html: `<b>${object.name}</b><br/>Forecast: ${weightAt(object.i, t).toFixed(1)} / h` +
+          (D.a[Math.floor(t) % N_HOURS][object.i] === null ? "" : `<br/>Actual: ${D.a[Math.floor(t) % N_HOURS][object.i]}`),
+    style: { backgroundColor: "#1e293b", color: "white", fontSize: "12px" },
+  } : null,
+});
+
+function frame(now) {
+  const dt = (now - lastTs) / 1000;
+  lastTs = now;
+  if (playing) {
+    t += dt / SECONDS_PER_HOUR;
+    if (t >= N_HOURS - 1) t = 0;
+    slider.value = t;
+  }
+  // redraw at most 30 times per second and only when time moved
+  const step = Math.round(t * 30);
+  if (step !== lastStep) {
+    lastStep = step;
+    const h = Math.floor(t) % N_HOURS;
+    clock.textContent = D.hours[h];
+    const tot = D.totals[h] * (1 - (t - h)) + D.totals[Math.min(h + 1, N_HOURS - 1)] * (t - h);
+    total.textContent = `${Math.round(tot).toLocaleString("en-US")} trips/h`;
+    deckgl.setProps({ layers: layersAt(t, step) });
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

@@ -1,13 +1,21 @@
 import json
+import sys
+from datetime import date, timedelta
 from pathlib import Path
 from urllib.parse import quote
-from urllib.request import urlretrieve
+
 import altair as alt
+import duckdb
 import numpy as np
 import pandas as pd
-import pydeck as pdk
 import streamlit as st
 import streamlit.components.v1 as components
+
+# make the pedalpulse package importable also without `pip install -e .`
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from pedalpulse import config  # noqa: E402
+from pedalpulse.dataset import SPLITS, load_station_hours, release_path  # noqa: E402
 
 st.set_page_config(
     page_title="PedalPulse – NYC Citi Bike Demand Forecast",
@@ -15,659 +23,342 @@ st.set_page_config(
     layout="wide",
 )
 
-REPO_OWNER = "0Asena0"
-REPO_NAME = "PDS_Group19_PedalPulse"
-SOURCE_BRANCH = "branch_benjamin"
-RELEASE_TAG = "data-v1"
-
-RAW_BASE_URL = f"https://raw.githubusercontent.com/{REPO_OWNER}/{REPO_NAME}/{SOURCE_BRANCH}"
-RELEASE_BASE_URL = f"https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/download/{RELEASE_TAG}"
-
-COHORT_PATH = Path("data/cohort.csv")
-MANIFEST_PATH = Path("data/manifest.csv")
-METRICS_PATH = Path("reports/holdout_metrics.json")
-PROCESSED_DIR = Path("data/processed")
-PREDS_PATH = (
-    PROCESSED_DIR / "predictions.parquet"
-    if (PROCESSED_DIR / "predictions.parquet").exists()
-    else PROCESSED_DIR / "dummy_predictions.parquet"
-)
-ACTUALS_PATH = (
-    PROCESSED_DIR / "actuals.parquet"
-    if (PROCESSED_DIR / "actuals.parquet").exists()
-    else PROCESSED_DIR / "dummy_actuals.parquet"
-)
-LOCAL_TZ = "America/New_York"
+# forecasts from modelling (B), format see docs/forecast_contract.md
+PREDICTIONS_DIR = config.DATA_DIR / "predictions"
+LOCAL_TZ = config.TIMEZONE
 WEEKDAYS_EN = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+MODE_LABELS = {
+    "dummy": "Dummy (made-up numbers)",
+    "validation": "Validation backtest",
+    "test": "Test (final holdout)",
+}
 
-BIKE_SVG = (
-    '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">'
-    '<circle cx="32" cy="32" r="30" fill="#ffffff" stroke="#ea580c" stroke-width="4"/>'
-    '<circle cx="20" cy="40" r="8" fill="none" stroke="#1e293b" stroke-width="3.2"/>'
-    '<circle cx="44" cy="40" r="8" fill="none" stroke="#1e293b" stroke-width="3.2"/>'
-    '<path d="M20 40 L29 27 L39 27 L44 40 M29 27 L33 40 L20 40 M37 22 L42 22 M26 24 L31 24" '
-    'fill="none" stroke="#ea580c" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>'
-    '</svg>'
-)
-BIKE_ICON_URL = "data:image/svg+xml;charset=utf-8," + quote(BIKE_SVG)
+def split_for_day(day: date) -> str:
+    return "dev" if day <= config.DEV_END else "holdout"
 
 
-def _normalize_station_columns(df: pd.DataFrame) -> pd.DataFrame:
-    df = df.copy()
-    df.columns = [c.strip() for c in df.columns]
-    lower_to_orig = {c.lower(): c for c in df.columns}
+def split_available(split: str) -> bool:
+    return (config.RELEASE_DIR / SPLITS[split]).exists()
 
-    aliases = {
-        "station_id": ["station_id", "start_station_id", "id"],
-        "station_name": ["station_name", "start_station_name", "name"],
-        "lat": ["lat", "latitude", "start_lat", "station_lat", "y"],
-        "lon": ["lon", "lng", "longitude", "start_lng", "start_lon", "station_lng", "station_lon", "x"],
-        "borough": ["borough", "district", "neighborhood"],
+
+def local_day_bounds_utc(day: date) -> tuple[pd.Timestamp, pd.Timestamp]:
+    start = pd.Timestamp(day).tz_localize(LOCAL_TZ).tz_convert("UTC")
+    end = pd.Timestamp(day + timedelta(days=1)).tz_localize(LOCAL_TZ).tz_convert("UTC")
+    return start, end
+
+
+def list_prediction_files() -> list[Path]:
+    if not PREDICTIONS_DIR.exists():
+        return []
+    return sorted(PREDICTIONS_DIR.glob("*.parquet"))
+
+
+@st.cache_data
+def read_file_info(path: str) -> dict:
+    with duckdb.connect() as con:
+        row = con.execute(
+            f"""
+            SELECT any_value(model_version), any_value(data_mode), any_value(fold),
+                   count(DISTINCT station_id), count(*)
+            FROM read_parquet('{path}')
+            WHERE target = 'pickups'
+            """
+        ).fetchone()
+        hours = con.execute(
+            f"SELECT DISTINCT target_start_utc FROM read_parquet('{path}') WHERE target = 'pickups'"
+        ).df()["target_start_utc"]
+    local_dates = sorted(pd.to_datetime(hours, utc=True).dt.tz_convert(LOCAL_TZ).dt.date.unique())
+    return {
+        "model_version": str(row[0]),
+        "data_mode": str(row[1]),
+        "fold": "" if row[2] is None else str(row[2]),
+        "n_stations": int(row[3]),
+        "n_rows": int(row[4]),
+        "dates": local_dates,
     }
-
-    rename_map = {}
-    for target, candidates in aliases.items():
-        if target in df.columns:
-            continue
-        for cand in candidates:
-            if cand in lower_to_orig:
-                rename_map[lower_to_orig[cand]] = target
-                break
-
-    return df.rename(columns=rename_map)
-
-
-def _ensure_branch_file(local_path: Path, repo_rel_path: str) -> Path:
-    if local_path.exists():
-        return local_path
-    local_path.parent.mkdir(parents=True, exist_ok=True)
-    url = f"{RAW_BASE_URL}/{repo_rel_path}"
-    urlretrieve(url, local_path)
-    return local_path
-
-
-def _ensure_release_asset(filename: str) -> Path | None:
-    PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
-    target = PROCESSED_DIR / filename
-    if target.exists() and target.stat().st_size > 0:
-        return target
-    try:
-        urlretrieve(f"{RELEASE_BASE_URL}/{filename}", target)
-        if target.exists() and target.stat().st_size > 0:
-            return target
-    except Exception:
-        target.unlink(missing_ok=True)
-    return None
-
-
-def _find_and_download_stations_file(manifest_path: Path) -> Path | None:
-    PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
-
-    local_candidates = [
-        Path("data/stations.parquet"),
-        Path("data/stations.csv"),
-        PROCESSED_DIR / "stations.parquet",
-        PROCESSED_DIR / "stations.csv",
-    ]
-    for p in local_candidates:
-        if p.exists():
-            return p
-
-    candidate_urls: list[tuple[str, str]] = []
-    if manifest_path.exists():
-        manifest = pd.read_csv(manifest_path)
-        for col in manifest.columns:
-            for val in manifest[col].dropna().astype(str):
-                val_clean = val.strip()
-                if "station" in val_clean.lower() and (
-                    val_clean.endswith(".parquet") or val_clean.endswith(".csv")
-                ):
-                    filename = Path(val_clean).name
-                    url = val_clean if val_clean.startswith("http") else f"{RELEASE_BASE_URL}/{filename}"
-                    candidate_urls.append((filename, url))
-
-    for fallback_name in ["stations.parquet", "stations.csv"]:
-        candidate_urls.append((fallback_name, f"{RELEASE_BASE_URL}/{fallback_name}"))
-
-    seen = set()
-    for filename, url in candidate_urls:
-        if url in seen:
-            continue
-        seen.add(url)
-        target_path = PROCESSED_DIR / filename
-        try:
-            urlretrieve(url, target_path)
-            if target_path.exists() and target_path.stat().st_size > 0:
-                return target_path
-        except Exception:
-            if target_path.exists():
-                target_path.unlink(missing_ok=True)
-
-    return None
 
 
 @st.cache_data
 def load_stations() -> pd.DataFrame:
-    cohort_file = _ensure_branch_file(COHORT_PATH, "data/cohort.csv")
-    manifest_file = _ensure_branch_file(MANIFEST_PATH, "data/manifest.csv")
-
-    df = _normalize_station_columns(pd.read_csv(cohort_file))
+    df = pd.read_parquet(release_path("stations.parquet"))
+    df = df[df["is_cohort"]].copy()
     df["station_id"] = df["station_id"].astype(str)
-
-    if "lat" not in df.columns or "lon" not in df.columns:
-        stations_file = _find_and_download_stations_file(manifest_file)
-        if stations_file is not None:
-            st_df = (
-                pd.read_parquet(stations_file)
-                if stations_file.suffix == ".parquet"
-                else pd.read_csv(stations_file)
-            )
-            st_df = _normalize_station_columns(st_df)
-            if {"station_id", "lat", "lon"}.issubset(st_df.columns):
-                st_df["station_id"] = st_df["station_id"].astype(str)
-                extra_cols = [
-                    c for c in ["lat", "lon", "station_name", "borough"]
-                    if c in st_df.columns and c not in df.columns
-                ]
-                df = df.merge(
-                    st_df[["station_id"] + extra_cols].drop_duplicates("station_id"),
-                    on="station_id",
-                    how="left",
-                )
-
-    if "lat" not in df.columns or "lon" not in df.columns:
-        st.error("Station coordinates (`lat`/`lon`) could not be loaded.")
-        st.stop()
-
-    if "station_name" not in df.columns:
-        df["station_name"] = df["station_id"]
-    if "borough" not in df.columns:
-        df["borough"] = "NYC"
+    df = df.rename(columns={"name": "station_name", "lng": "lon"})
     df["borough"] = df["borough"].fillna("Unknown")
-
-    return df[["station_id", "station_name", "lat", "lon", "borough"]].drop_duplicates(
-        subset=["station_id"]
-    )
+    return df[["station_id", "station_name", "lat", "lon", "borough"]].drop_duplicates("station_id")
 
 
 @st.cache_data
 def load_context_hourly() -> pd.DataFrame:
-    cal_path = _ensure_release_asset("calendar.parquet")
-    weather_path = _ensure_release_asset("weather_forecast.parquet")
-    if cal_path is None:
-        return pd.DataFrame()
+    cal = pd.read_parquet(release_path("calendar.parquet"))[["hour_utc", "weekday", "is_holiday", "holiday_name"]]
+    w = pd.read_parquet(release_path("weather_forecast.parquet"))[
+        ["hour_utc", "temperature_2m", "precipitation", "wind_speed_10m"]
+    ]
+    return cal.merge(w, on="hour_utc", how="left")
 
-    cal = pd.read_parquet(cal_path)[["hour_utc", "weekday", "is_holiday", "holiday_name"]].copy()
-    cal["hour_utc"] = pd.to_datetime(cal["hour_utc"], utc=True)
 
-    if weather_path is not None:
-        w = pd.read_parquet(weather_path)[
-            ["hour_utc", "temperature_2m", "precipitation", "wind_speed_10m"]
-        ].copy()
-        w["hour_utc"] = pd.to_datetime(w["hour_utc"], utc=True)
-        w["precipitation"] = w["precipitation"].clip(lower=0.0)
-        cal = cal.merge(w, on="hour_utc", how="left")
-
-    return cal
+def load_actuals_day(day: date) -> pd.DataFrame:
+    """Observed station hours of one local day via Benjamin's loader (empty if the split is not downloaded)."""
+    split = split_for_day(day)
+    if not split_available(split):
+        return pd.DataFrame(columns=["station_id", "hour_utc", "hour_local", "pickups", "status"])
+    df = load_station_hours(
+        split,
+        with_calendar=False,
+        with_weather=False,
+        start_local=day.isoformat(),
+        end_local=day.isoformat(),
+    )
+    return df[["station_id", "hour_utc", "hour_local", "pickups", "status"]]
 
 
 @st.cache_data
-def load_forecasts(preds_path: Path, actuals_path: Path) -> pd.DataFrame:
-    preds = pd.read_parquet(preds_path)
+def load_forecasts(path: str, day: date) -> pd.DataFrame:
+    start_utc, end_utc = local_day_bounds_utc(day)
+    with duckdb.connect() as con:
+        preds = con.execute(
+            f"""
+            SELECT station_id, target_start_utc, origin_utc, prediction, model_version, data_mode, fold
+            FROM read_parquet('{path}')
+            WHERE target = 'pickups' AND target_start_utc >= ? AND target_start_utc < ?
+            """,
+            [start_utc.to_pydatetime(), end_utc.to_pydatetime()],
+        ).df()
     preds["station_id"] = preds["station_id"].astype(str)
     preds["target_start_utc"] = pd.to_datetime(preds["target_start_utc"], utc=True)
     preds["origin_utc"] = pd.to_datetime(preds["origin_utc"], utc=True)
 
-    if actuals_path.exists():
-        actuals = pd.read_parquet(actuals_path)
-        actuals["station_id"] = actuals["station_id"].astype(str)
-        actuals["target_start_utc"] = pd.to_datetime(actuals["target_start_utc"], utc=True)
-        df = preds.merge(
-            actuals[["station_id", "target_start_utc", "pickups", "status"]],
-            on=["station_id", "target_start_utc"],
-            how="left",
-        )
-        df["status"] = df["status"].fillna("future_or_unobserved")
-    else:
-        df = preds.copy()
-        df["pickups"] = pd.NA
-        df["status"] = "future_or_unobserved"
+    # actual pickups and status come from the station-hour tables (forecast contract)
+    actuals = load_actuals_day(day).rename(columns={"hour_utc": "target_start_utc"})
+    actuals["target_start_utc"] = pd.to_datetime(actuals["target_start_utc"], utc=True)
+    df = preds.merge(actuals, on=["station_id", "target_start_utc"], how="left")
+    df["status"] = df["status"].fillna("no_actuals")
+    # inactive and dst_repeat hours are not used for errors (data contract), so they count as missing here
+    df["pickups"] = df["pickups"].where(df["status"] == "observed").astype(float)
+
+    # 7-day baseline: same local hour one week earlier, known at the forecast origin
+    lag = load_actuals_day(day - timedelta(days=7))
+    lag = lag[lag["status"] == "observed"][["station_id", "hour_local", "pickups"]]
+    lag = lag.rename(columns={"pickups": "baseline_prediction"})
 
     local_dt = df["target_start_utc"].dt.tz_convert(LOCAL_TZ)
     df["local_date"] = local_dt.dt.date
     df["local_hour"] = local_dt.dt.hour
-    return df
+    df = df.drop(columns=["hour_local"], errors="ignore").merge(
+        lag, left_on=["station_id", "local_hour"], right_on=["station_id", "hour_local"], how="left"
+    )
+    df["baseline_prediction"] = df["baseline_prediction"].astype(float)
+
+    # fall-back day: the repeated 01:00 hour has no pickups by construction, keep only the first one
+    df = df.sort_values("target_start_utc").drop_duplicates(["station_id", "local_hour"], keep="first")
+    return df.drop(columns=["hour_local"])
 
 
 @st.cache_data
-def load_holdout_metrics() -> dict:
-    if METRICS_PATH.exists():
-        try:
-            return json.loads(METRICS_PATH.read_text())
-        except Exception:
-            pass
+def compute_file_metrics(path: str, fold: str) -> dict | None:
+    """MAE etc. of the whole prediction file against observed hours, plus the 7-day baseline on the same rows."""
+    split = "holdout" if fold == "test" else "dev"
+    if not split_available(split):
+        return None
+    hours = release_path(SPLITS[split])
+    lag_files = [release_path(SPLITS[s]) for s in ("dev", "holdout") if split_available(s)]
+    lag_src = " UNION ALL ".join(f"SELECT * FROM read_parquet('{f}')" for f in lag_files)
+    query = f"""
+        WITH p AS (
+            SELECT station_id, target_start_utc AS hour_utc, prediction
+            FROM read_parquet('{path}') WHERE target = 'pickups'
+        ),
+        j AS (
+            SELECT p.prediction, s.pickups, l.pickups AS baseline
+            FROM p
+            JOIN read_parquet('{hours}') s USING (station_id, hour_utc)
+            LEFT JOIN ({lag_src}) l
+              ON l.station_id = s.station_id AND l.hour_local = s.hour_local
+             AND l.date_local = s.date_local - INTERVAL 7 DAY AND l.status = 'observed'
+            WHERE s.status = 'observed'
+        )
+        SELECT
+            count(*), avg(abs(prediction - pickups)), sqrt(avg(power(prediction - pickups, 2))),
+            avg(prediction - pickups), sum(abs(prediction - pickups)) / sum(pickups),
+            count(baseline),
+            avg(abs(prediction - pickups)) FILTER (WHERE baseline IS NOT NULL),
+            avg(abs(baseline - pickups)), sqrt(avg(power(baseline - pickups, 2))),
+            avg(baseline - pickups), sum(abs(baseline - pickups)) / sum(pickups) FILTER (WHERE baseline IS NOT NULL)
+        FROM j
+    """
+    with duckdb.connect() as con:
+        con.execute("SET enable_progress_bar = false")
+        r = con.execute(query).fetchone()
+    if not r[0]:
+        return None
     return {
-        "model_version": "hist_gbdt_v1",
-        "baseline_weekly_lag": {"mae": 1.302, "rmse": 2.816, "bias": 0.034},
-        "model": {"mae": 0.991, "rmse": 2.011, "bias": -0.107},
+        "n": int(r[0]), "mae": r[1], "rmse": r[2], "bias": r[3], "wape": r[4],
+        "n_common": int(r[5]), "mae_common": r[6],
+        "base_mae": r[7], "base_rmse": r[8], "base_bias": r[9], "base_wape": r[10],
     }
 
 
-def assign_color(pred: float) -> list[int]:
-    if pd.isna(pred):
-        return [150, 150, 150, 160]
-    if pred < 2.0:
-        return [65, 182, 196, 200]
-    if pred < 6.0:
-        return [44, 127, 184, 210]
-    if pred < 12.0:
-        return [253, 174, 97, 225]
-    if pred < 20.0:
-        return [244, 109, 67, 235]
-    return [215, 48, 39, 245]
+def build_bike_flows(cur_df: pd.DataFrame, next_pred: pd.Series, max_flows: int = 10) -> list[dict]:
+    """Pairs for the bike illustration: stations whose forecast drops in the next hour -> nearby stations where it rises.
 
+    This is only a picture of the change in demand, not real trips.
+    """
+    df = cur_df[["station_id", "lat", "lon"]].copy()
+    df["delta"] = next_pred.to_numpy() - cur_df["prediction"].to_numpy()
+    df = df.dropna(subset=["delta"])
+    origins = df[df["delta"] <= -0.5].sort_values("delta").head(max_flows * 3)
+    dests = df[df["delta"] >= 0.5].sort_values("delta", ascending=False).head(max_flows)
 
-def build_bike_flows(
-    valid_map_df: pd.DataFrame,
-    prev_hour_df: pd.DataFrame,
-    progress_t: float = 0.55,
-    max_flows: int = 20,
-) -> pd.DataFrame:
-    if valid_map_df.empty or prev_hour_df.empty:
-        return pd.DataFrame()
-
-    prev_lookup = prev_hour_df[["station_id", "prediction"]].rename(columns={"prediction": "prev_pred"})
-    df = valid_map_df[["station_id", "station_name", "lat", "lon", "prediction"]].merge(
-        prev_lookup, on="station_id", how="left"
-    )
-    df["prediction"] = df["prediction"].fillna(0.0)
-    df["prev_pred"] = df["prev_pred"].fillna(0.0)
-    df["delta"] = df["prediction"] - df["prev_pred"]
-
-    origins = df[df["delta"] < -0.15].sort_values("delta", ascending=True).head(max_flows * 2)
-    if len(origins) < max_flows:
-        fallback_origins = (
-            df[(df["prev_pred"] > 0.4) | (df["prediction"] > 0.4)]
-            .sort_values("delta", ascending=True)
-            .head(max_flows * 2)
-        )
-        origins = pd.concat([origins, fallback_origins]).drop_duplicates("station_id").head(max_flows * 2)
-
-    dests = df[df["delta"] > 0.15].sort_values("delta", ascending=False).head(max_flows * 2)
-    if len(dests) < max_flows:
-        fallback_dests = df.sort_values("prediction", ascending=False).head(max_flows * 2)
-        dests = pd.concat([dests, fallback_dests]).drop_duplicates("station_id").head(max_flows * 2)
-
-    if origins.empty or dests.empty:
-        return pd.DataFrame()
-
-    rows = []
-    used_origins = set()
-    used_dests = set()
-
-    for _, d_row in dests.iterrows():
-        if len(rows) >= max_flows:
+    flows, used = [], set()
+    for d in dests.itertuples():
+        cand = origins[~origins["station_id"].isin(used)]
+        if cand.empty:
             break
-        if d_row["station_id"] in used_dests:
+        # rough distance in degrees, longitude scaled for New York's latitude
+        dist = np.hypot(cand["lat"] - d.lat, (cand["lon"] - d.lon) * 0.76)
+        ok = dist[(dist > 0.004) & (dist < 0.035)]  # about 0.4 to 4 km
+        if ok.empty:
             continue
-
-        candidates = origins[
-            (~origins["station_id"].isin(used_origins))
-            & (origins["station_id"] != d_row["station_id"])
-        ].copy()
-        if candidates.empty:
+        o = cand.loc[ok.idxmin()]
+        used.add(o["station_id"])
+        flows.append({"lonA": round(float(o["lon"]), 5), "latA": round(float(o["lat"]), 5),
+                      "lonB": round(float(d.lon), 5), "latB": round(float(d.lat), 5)})
+        if len(flows) >= max_flows:
             break
-
-        dist_sq = (candidates["lat"] - d_row["lat"]) ** 2 + (candidates["lon"] - d_row["lon"]) ** 2
-        far_enough = candidates[dist_sq > 0.00003]
-        chosen_pool = far_enough if not far_enough.empty else candidates
-        o_row = chosen_pool.iloc[0]
-
-        used_origins.add(o_row["station_id"])
-        used_dests.add(d_row["station_id"])
-
-        lon_a, lat_a = float(o_row["lon"]), float(o_row["lat"])
-        lon_b, lat_b = float(d_row["lon"]), float(d_row["lat"])
-
-        lon_bike = lon_a + progress_t * (lon_b - lon_a)
-        lat_bike = lat_a + progress_t * (lat_b - lat_a) + 0.0020 * float(np.sin(np.pi * progress_t))
-
-        surge = max(float(d_row["delta"]), 0.5)
-        rows.append(
-            {
-                "from_name": str(o_row["station_name"]),
-                "to_name": str(d_row["station_name"]),
-                "lon_a": lon_a,
-                "lat_a": lat_a,
-                "lon_b": lon_b,
-                "lat_b": lat_b,
-                "lon_bike": lon_bike,
-                "lat_bike": lat_bike,
-                "icon_data": {
-                    "url": BIKE_ICON_URL,
-                    "width": 64,
-                    "height": 64,
-                    "anchorX": 32,
-                    "anchorY": 32,
-                },
-                "surge": round(surge, 1),
-                "arc_width": min(2.0 + surge * 0.35, 6.0),
-            }
-        )
-
-    return pd.DataFrame(rows)
+    return flows
 
 
-def render_smooth_wave_player(
-    filtered_stations: pd.DataFrame,
+def _bike_svg(mirror: bool) -> str:
+    # side view of a bike, light wheels so it is visible on the dark map
+    flip = ' transform="translate(48,0) scale(-1,1)"' if mirror else ""
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="48" height="32" viewBox="0 0 48 32">'
+        f"<g{flip}>"
+        '<circle cx="11" cy="21" r="8" fill="none" stroke="#f8fafc" stroke-width="2.5"/>'
+        '<circle cx="37" cy="21" r="8" fill="none" stroke="#f8fafc" stroke-width="2.5"/>'
+        '<path d="M11 21 L19 9 L33 9 L37 21 M19 9 L24 21 L11 21 M24 21 L33 9 M17 6 L22 6 M33 9 L31 4 L35 4" '
+        'fill="none" stroke="#f97316" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>'
+        "</g></svg>"
+    )
+    return "data:image/svg+xml;charset=utf-8," + quote(svg)
+
+
+MAP_TEMPLATE = Path(__file__).with_name("map_component.html")
+DECK_GL_URL = "https://unpkg.com/deck.gl@8.9.33/dist.min.js"
+
+
+def render_map(
+    map_stations: pd.DataFrame,
     day_df: pd.DataFrame,
     available_hours: list[int],
-    selected_date: object,
-    selected_borough: str,
-    map_style: str,
-    show_bike_flows: bool,
-    center_lat: float,
-    center_lon: float,
-    zoom_level: float,
+    start_hour: int,
+    show_flows: bool,
+    show_points: bool,
+    zoom: float,
+    height: int = 520,
 ) -> None:
-    valid_st = filtered_stations.dropna(subset=["lat", "lon"]).copy()
-    if valid_st.empty:
+    """Map with an hour slider and play button; the animation runs in the browser."""
+    if map_stations.empty:
         st.info("No stations with coordinates in this selection.")
         return
+    st_df = map_stations[["station_id", "station_name", "lat", "lon"]].reset_index(drop=True)
 
-    hourly_frames = []
+    pred = day_df.pivot_table(index="station_id", columns="local_hour", values="prediction", aggfunc="first")
+    act = day_df.pivot_table(index="station_id", columns="local_hour", values="pickups", aggfunc="first")
+    pred = pred.reindex(index=st_df["station_id"], columns=available_hours)
+    act = act.reindex(index=st_df["station_id"], columns=available_hours)
+
+    weights, actuals, totals, flows = [], [], [], []
     for idx, h in enumerate(available_hours):
-        h_df = day_df[day_df["local_hour"] == h]
-        prev_h = available_hours[(idx - 1) % len(available_hours)]
-        prev_df = day_df[day_df["local_hour"] == prev_h]
+        w = pred[h].fillna(0.0).round(2)
+        weights.append(w.tolist())
+        actuals.append([None if pd.isna(v) else int(v) for v in act[h]])
+        totals.append(round(float(w.sum())))
+        hour_flows = []
+        if show_flows:
+            # during hour h the bikes ride towards the stations that get busier in the next hour
+            nxt = available_hours[min(idx + 1, len(available_hours) - 1)]
+            hour_flows = build_bike_flows(st_df.assign(prediction=pred[h].to_numpy()), pred[nxt])
+        flows.append(hour_flows)
 
-        merged = valid_st[["station_id", "station_name", "lat", "lon"]].merge(
-            h_df[["station_id", "prediction"]], on="station_id", how="left"
-        )
-        pts = [
-            [round(float(r.lon), 5), round(float(r.lat), 5), round(float(r.prediction or 0.0), 2)]
-            for r in merged.itertuples()
-        ]
-
-        flows_list = []
-        if show_bike_flows:
-            f_df = build_bike_flows(merged, prev_df, progress_t=0.5, max_flows=18)
-            for f in f_df.itertuples():
-                flows_list.append(
-                    {
-                        "lon_a": round(float(f.lon_a), 5),
-                        "lat_a": round(float(f.lat_a), 5),
-                        "lon_b": round(float(f.lon_b), 5),
-                        "lat_b": round(float(f.lat_b), 5),
-                        "arc_width": round(float(f.arc_width), 2),
-                        "from_name": f.from_name,
-                        "to_name": f.to_name,
-                    }
-                )
-
-        hourly_frames.append(
-            {
-                "hour_label": f"{h:02d}:00",
-                "total_trips": round(float(merged["prediction"].fillna(0.0).sum())),
-                "points": pts,
-                "flows": flows_list,
-            }
-        )
-
-    payload_json = json.dumps(
-        {
-            "frames": hourly_frames,
-            "bikeIconUrl": BIKE_ICON_URL,
-            "mapStyle": map_style,
-            "showBikeFlows": show_bike_flows,
-            "centerLat": center_lat,
-            "centerLon": center_lon,
-            "zoom": zoom_level,
-            "dateStr": str(selected_date),
-            "borough": selected_borough,
-        }
+    payload = {
+        "st": [[round(r.lon, 5), round(r.lat, 5), str(r.station_name)] for r in st_df.itertuples()],
+        "hours": [f"{h:02d}:00" for h in available_hours],
+        "w": weights,
+        "a": actuals,
+        "totals": totals,
+        "flows": flows,
+        "startIdx": available_hours.index(start_hour),
+        "center": [float(st_df["lat"].mean()), float(st_df["lon"].mean())],
+        "zoom": zoom,
+        "showFlows": show_flows,
+        "showPoints": show_points,
+        "bikeRight": _bike_svg(mirror=False),
+        "bikeLeft": _bike_svg(mirror=True),
+    }
+    html = (
+        MAP_TEMPLATE.read_text(encoding="utf-8")
+        .replace("__DECK_SRC__", DECK_GL_URL)
+        .replace("__HEIGHT__", str(height))
+        .replace("__PAYLOAD__", json.dumps(payload))
     )
-
-    html_code = f"""
-    <!DOCTYPE html>
-    <html>
-    <head>
-      <meta charset="utf-8" />
-      <script src="https://unpkg.com/deck.gl@8.9.33/dist.min.js"></script>
-      <style>
-        body {{ margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0f172a; }}
-        #wrap {{ position: relative; width: 100%; height: 500px; border-radius: 10px; overflow: hidden; }}
-        #deck-canvas {{ width: 100%; height: 100%; }}
-        #hud {{
-          position: absolute; top: 12px; left: 12px; right: 12px; z-index: 10;
-          display: flex; align-items: center; justify-content: space-between; gap: 12px;
-          background: rgba(15, 23, 42, 0.86); backdrop-filter: blur(6px);
-          color: #f8fafc; padding: 10px 14px; border-radius: 10px;
-          border: 1px solid rgba(148, 163, 184, 0.25); font-size: 13px;
-        }}
-        .pill {{
-          background: #ea580c; color: #fff; font-weight: 700;
-          padding: 4px 10px; border-radius: 999px; font-variant-numeric: tabular-nums;
-        }}
-        button {{
-          background: #2563eb; color: #fff; border: none; border-radius: 6px;
-          padding: 5px 11px; font-weight: 600; cursor: pointer; font-size: 12px;
-        }}
-        button:hover {{ background: #1d4ed8; }}
-        input[type=range] {{ accent-color: #ea580c; cursor: pointer; width: 150px; }}
-      </style>
-    </head>
-    <body>
-      <div id="wrap">
-        <div id="hud">
-          <div style="display:flex;align-items:center;gap:10px;">
-            <button id="toggle-btn">⏸ Pause</button>
-            <span class="pill" id="clock-lbl">00:00</span>
-            <span id="trips-lbl" style="color:#cbd5e1;">0 trips/h</span>
-          </div>
-          <div style="display:flex;align-items:center;gap:8px;">
-            <span style="color:#94a3b8;font-size:12px;">Speed</span>
-            <input id="speed-slider" type="range" min="0.4" max="2.5" step="0.1" value="1.0" />
-          </div>
-        </div>
-        <canvas id="deck-canvas"></canvas>
-      </div>
-
-      <script>
-        const DATA = {payload_json};
-        const frames = DATA.frames;
-        let playing = true;
-        let speed = 1.0;
-        let simTime = 8.0; // start at 08:00
-        let lastTs = performance.now();
-
-        const clockLbl = document.getElementById("clock-lbl");
-        const tripsLbl = document.getElementById("trips-lbl");
-        const toggleBtn = document.getElementById("toggle-btn");
-        const speedSlider = document.getElementById("speed-slider");
-
-        toggleBtn.onclick = () => {{
-          playing = !playing;
-          toggleBtn.textContent = playing ? "⏸ Pause" : "▶ Play";
-        }};
-        speedSlider.oninput = (e) => {{
-          speed = parseFloat(e.target.value);
-        }};
-
-        const deckgl = new deck.Deck({{
-          canvas: "deck-canvas",
-          initialViewState: {{
-            latitude: DATA.centerLat,
-            longitude: DATA.centerLon,
-            zoom: DATA.zoom,
-            pitch: DATA.showBikeFlows ? 26 : 0,
-            bearing: 0
-          }},
-          controller: true,
-          layers: []
-        }});
-
-        function getColor(w) {{
-          if (w < 2) return [65, 182, 196, 200];
-          if (w < 6) return [44, 127, 184, 215];
-          if (w < 12) return [253, 174, 97, 230];
-          if (w < 20) return [244, 109, 67, 240];
-          return [215, 48, 39, 250];
-        }}
-
-        function renderFrame(now) {{
-          const dt = (now - lastTs) / 1000.0;
-          lastTs = now;
-          if (playing) {{
-            simTime = (simTime + dt * 0.42 * speed) % frames.length;
-          }}
-
-          const idxA = Math.floor(simTime) % frames.length;
-          const idxB = (idxA + 1) % frames.length;
-          const alpha = simTime - Math.floor(simTime); // smooth 0 -> 1 interpolation within the hour
-
-          const fA = frames[idxA];
-          const fB = frames[idxB];
-
-          const interpTrips = Math.round(fA.total_trips * (1 - alpha) + fB.total_trips * alpha);
-          clockLbl.textContent = `${{DATA.dateStr}} · ${{fA.hour_label}}`;
-          tripsLbl.textContent = `${{interpTrips.toLocaleString()}} trips/h (${{DATA.borough}})`;
-
-          // Smoothly blend station weights between hour idxA and idxB
-          const blendedPoints = fA.points.map((p, i) => {{
-            const wB = fB.points[i] ? fB.points[i][2] : p[2];
-            const w = p[2] * (1 - alpha) + wB * alpha;
-            return {{ lon: p[0], lat: p[1], weight: w }};
-          }});
-
-          const layers = [
-            new deck.TileLayer({{
-              id: "basemap",
-              data: "https://basemaps.cartocdn.com/dark_all/{{z}}/{{x}}/{{y}}.png",
-              minZoom: 0,
-              maxZoom: 19,
-              tileSize: 256,
-              renderSubLayers: props => {{
-                const {{ bbox: {{ west, south, east, north }} }} = props.tile;
-                return new deck.BitmapLayer(props, {{
-                  data: null,
-                  image: props.data,
-                  bounds: [west, south, east, north]
-                }});
-              }}
-            }})
-          ];
-
-          if (DATA.mapStyle === "Smooth Heatmap Wave" || DATA.mapStyle === "Heatmap + Stations") {{
-            layers.push(new deck.HeatmapLayer({{
-              id: "heat-wave",
-              data: blendedPoints,
-              getPosition: d => [d.lon, d.lat],
-              getWeight: d => d.weight,
-              radiusPixels: 48,
-              intensity: 1.35,
-              threshold: 0.04,
-              opacity: 0.82
-            }}));
-          }}
-
-          if (DATA.mapStyle === "Station Points" || DATA.mapStyle === "Heatmap + Stations") {{
-            layers.push(new deck.ScatterplotLayer({{
-              id: "station-pts",
-              data: blendedPoints,
-              getPosition: d => [d.lon, d.lat],
-              getFillColor: d => getColor(d.weight),
-              getRadius: 45,
-              radiusMinPixels: 2.5,
-              radiusMaxPixels: 10
-            }}));
-          }}
-
-          if (DATA.showBikeFlows && fB.flows.length > 0) {{
-            // Continuous bicycle travel along A -> B arcs (2 bike waves per hour for lively motion)
-            const tBike = (alpha * 1.5) % 1.0;
-            const bikes = fB.flows.map(fl => {{
-              const lon = fl.lon_a + tBike * (fl.lon_b - fl.lon_a);
-              const lat = fl.lat_a + tBike * (fl.lat_b - fl.lat_a) + 0.0020 * Math.sin(Math.PI * tBike);
-              return {{ lon, lat }};
-            }});
-
-            layers.push(new deck.ArcLayer({{
-              id: "flow-arcs",
-              data: fB.flows,
-              getSourcePosition: d => [d.lon_a, d.lat_a],
-              getTargetPosition: d => [d.lon_b, d.lat_b],
-              getSourceColor: [56, 189, 248, 175],
-              getTargetColor: [249, 115, 22, 230],
-              getWidth: d => d.arc_width
-            }}));
-
-            layers.push(new deck.IconLayer({{
-              id: "moving-bikes",
-              data: bikes,
-              getPosition: d => [d.lon, d.lat],
-              getIcon: () => ({{
-                url: DATA.bikeIconUrl,
-                width: 64,
-                height: 64,
-                anchorX: 32,
-                anchorY: 32
-              }}),
-              getSize: 28,
-              sizeUnits: "pixels"
-            }}));
-          }}
-
-          deckgl.setProps({{ layers }});
-          requestAnimationFrame(renderFrame);
-        }}
-
-        requestAnimationFrame(renderFrame);
-      </script>
-    </body>
-    </html>
-    """
-    components.html(html_code, height=505)
+    components.html(html, height=height + 6)
 
 
-def render_methodology_expander() -> None:
-    metrics = load_holdout_metrics()
-    base_m = metrics.get("baseline_weekly_lag", {})
-    mod_m = metrics.get("model", {})
-    base_mae = float(base_m.get("mae", 1.302))
-    mod_mae = float(mod_m.get("mae", 0.991))
-    improvement_pct = (1.0 - mod_mae / base_mae) * 100.0 if base_mae > 0 else 0.0
+def render_method_tab(pred_file: str, info: dict) -> None:
+    mode = info["data_mode"]
+    fold = info["fold"]
+    first_day, last_day = info["dates"][0], info["dates"][-1]
 
-    with st.expander("ℹ️ About PedalPulse & Forecast Methodology", expanded=False):
+    with st.container():
         c_info, c_bench = st.columns([1.6, 1.0])
         with c_info:
             st.markdown(
-                """
+                f"""
                 **What does this dashboard show?**
-                * **Target Metric:** Predicts **hourly bike departures (`pickups`)** per station across NYC's frozen 2,072-station cohort (not real-time dock inventory).
-                * **Leakage-Free Forecast Origin (Assumption E1):** All forecasts for target date $D$ are generated strictly at **00:00 NYC local time** (`origin_utc`) using only historical local-hour lags (`1d`, `2d`, `7d`, `14d` — DST-safe), station metadata, calendar indicators, and day-ahead weather forecasts (`available_at_utc <= origin_utc`).
-                * **Backtest Explorer Window:** The interactive explorer displays **March 2026** (the final 31 days of the 6-month out-of-sample holdout period `2025-10-01` to `2026-03-31`), enabling side-by-side comparison against observed Citi Bike trip counts (`Actual`).
+                * **Target:** hourly bike departures (`pickups`) per station for the {info["n_stations"]:,} stations of the frozen cohort (not the number of bikes at the dock).
+                * **Forecast origin (assumption E1):** the forecast for local day $D$ is made at **00:00 NYC local time** (`origin_utc`) and only uses information known at that time (see `docs/data_contract.md`).
+                * **Forecasts:** `{info["model_version"]}`, mode **{MODE_LABELS.get(mode, mode)}**{f" on fold `{fold}`" if fold else ""}, {first_day} to {last_day}. All forecasts are historical backtests, nothing here is live.
+                * **Actuals:** `pickups` and `status` from the station-hour tables (`data-v2`). Only hours with `status = observed` count for errors; `inactive` and `dst_repeat` hours are left out.
+                * **7-day baseline:** pickups at the same local hour one week earlier.
                 """
             )
         with c_bench:
-            st.markdown(f"**6-Month Out-of-Sample Holdout (`-{improvement_pct:.1f}%` MAE vs. Baseline)**")
+            if mode == "dummy":
+                st.info("No error metrics for dummy forecasts.")
+                return
+            with st.spinner("Computing errors for the whole forecast file..."):
+                m = compute_file_metrics(pred_file, fold)
+            if m is None:
+                st.info("Actuals for this period are not downloaded (`data/release/`), so no error metrics.")
+                return
+            improvement_pct = (1.0 - m["mae_common"] / m["base_mae"]) * 100.0 if m["base_mae"] else 0.0
+            st.markdown(f"**Errors over the whole period** (MAE {improvement_pct:.1f} % lower than the baseline)")
             bench_df = pd.DataFrame(
                 [
                     {
-                        "Model": "7-Day Seasonal Lag Baseline",
-                        "MAE": f"{base_mae:.3f}",
-                        "RMSE": f"{float(base_m.get('rmse', 2.816)):.3f}",
-                        "Bias": f"{float(base_m.get('bias', 0.034)):+.3f}",
+                        "Forecast": info["model_version"],
+                        "Rows": f"{m['n']:,}",
+                        "MAE": f"{m['mae']:.3f}",
+                        "RMSE": f"{m['rmse']:.3f}",
+                        "Bias": f"{m['bias']:+.3f}",
+                        "WAPE": f"{m['wape']:.3f}",
                     },
                     {
-                        "Model": f"ML Model ({metrics.get('model_version', 'hist_gbdt_v1')})",
-                        "MAE": f"{mod_mae:.3f}",
-                        "RMSE": f"{float(mod_m.get('rmse', 2.011)):.3f}",
-                        "Bias": f"{float(mod_m.get('bias', -0.107)):+.3f}",
+                        "Forecast": "7-day baseline",
+                        "Rows": f"{m['n_common']:,}",
+                        "MAE": f"{m['base_mae']:.3f}",
+                        "RMSE": f"{m['base_rmse']:.3f}",
+                        "Bias": f"{m['base_bias']:+.3f}",
+                        "WAPE": f"{m['base_wape']:.3f}",
                     },
                 ]
             )
             st.dataframe(bench_df, use_container_width=True, hide_index=True)
+            st.caption(
+                f"The % compares both on the {m['n_common']:,} hours where the baseline exists "
+                f"(model MAE there: {m['mae_common']:.3f})."
+            )
 
 
 def render_citywide_day_curve(
@@ -746,53 +437,12 @@ def render_citywide_day_curve(
         st.altair_chart((lines + cursor_rule).properties(height=185), use_container_width=True)
 
 
-def render_legend(map_style: str, show_bike_flows: bool) -> None:
-    parts = []
-    if map_style == "Smooth Heatmap Wave":
-        parts.append(
-            '<span><strong>Demand Density:</strong> '
-            '<span style="background:linear-gradient(90deg,#1e3a8a,#06b6d4,#facc15,#f97316,#dc2626);'
-            'display:inline-block;width:140px;height:11px;border-radius:4px;vertical-align:middle;margin:0 6px;"></span>'
-            'low → hotspot wave</span>'
-        )
-    else:
-        items = [
-            ("#41b6c4", "< 2"),
-            ("#2c7fb8", "2 – 5.9"),
-            ("#fdae61", "6 – 11.9"),
-            ("#f46d43", "12 – 19.9"),
-            ("#d73027", "≥ 20"),
-            ("#969696", "missing"),
-        ]
-        badges = "".join(
-            f'<span style="display:inline-flex;align-items:center;margin-right:12px;">'
-            f'<span style="width:10px;height:10px;border-radius:50%;background:{color};'
-            f'display:inline-block;margin-right:5px;"></span>{label}</span>'
-            for color, label in items
-        )
-        parts.append(f'<span><strong style="margin-right:8px;">Trips / Hour:</strong>{badges}</span>')
-
-    if show_bike_flows:
-        parts.append(
-            '<span style="margin-left:14px;">🚲 <strong>A → B Flow:</strong> '
-            '<span style="color:#0284c7;">origin (cooling)</span> → '
-            '<span style="color:#ea580c;">destination (surging)</span></span>'
-        )
-
-    st.markdown(
-        f'<div style="margin-top:6px;margin-bottom:4px;font-size:13px;">{" ".join(parts)}</div>',
-        unsafe_allow_html=True,
-    )
-
-
 def render_station_detail(
     stations: pd.DataFrame,
     day_df: pd.DataFrame,
     selected_date: object,
     selected_borough: str,
 ) -> None:
-    st.divider()
-    st.subheader(f"Station Detail & Error Analysis ({selected_date})")
 
     day_totals = (
         day_df.groupby("station_id", as_index=False)["prediction"]
@@ -839,7 +489,7 @@ def render_station_detail(
     st_day["abs_error"] = st_day["error"].abs()
 
     observed_df = st_day[st_day["pickups"].notna()]
-    missing_hours = int((st_day["status"] == "missing").sum())
+    missing_hours = int(st_day["status"].isin(["inactive", "dst_repeat"]).sum())
 
     c1, c2, c3, c4 = st.columns(4)
     with c1.container(border=True):
@@ -848,7 +498,7 @@ def render_station_detail(
         if not observed_df.empty:
             st.metric("Daily Actual", f"{int(observed_df['pickups'].sum())} trips")
         else:
-            st.metric("Daily Actual", "pending")
+            st.metric("Daily Actual", "n/a")
     with c3.container(border=True):
         st.metric(
             "MAE (Avg Error/h)",
@@ -862,11 +512,11 @@ def render_station_detail(
 
     if observed_df.empty:
         st.info(
-            "Actual trip counts are not yet available for this target date. Select an earlier date on the left to compare against actuals."
+            "No observed actuals for this station on this date (status inactive, or the station-hour file is not downloaded)."
         )
     elif missing_hours > 0:
         st.caption(
-            f"Note: {missing_hours} hour(s) on this date are marked as missing data (`missing`)."
+            f"Note: {missing_hours} hour(s) on this date are `inactive` or `dst_repeat` and are left out of the errors."
         )
 
     tab_charts, tab_table = st.tabs(["Hourly Profile & Error", "Hourly Table & CSV Export"])
@@ -920,7 +570,7 @@ def render_station_detail(
         with col_right:
             st.markdown("**Hourly Error (Forecast − Actual)**")
             if observed_df.empty:
-                st.caption("No error bars available because actual counts are not yet observed.")
+                st.caption("No error bars because there are no observed actuals.")
             else:
                 bars = (
                     alt.Chart(st_day)
@@ -973,292 +623,156 @@ def render_station_detail(
 
 
 def main() -> None:
-    st.title("PedalPulse – Hourly Demand Forecast (NYC Citi Bike)")
-
-    if not PREDS_PATH.exists():
+    pred_files = list_prediction_files()
+    if not pred_files:
         st.error(
-            "Prediction file not found. Please run `python src/pedalpulse/train_forecast.py` first."
+            f"No forecast files in `{PREDICTIONS_DIR}`. Put the Parquet files from modelling "
+            "(e.g. `lightgbm-v1_validation_f4_all.parquet`) there, see `docs/forecast_contract.md`."
         )
         st.stop()
+    try:
+        stations = load_stations()
+        context_hourly = load_context_hourly()
+    except FileNotFoundError as err:
+        st.error(f"{err}")
+        st.stop()
 
-    stations = load_stations()
-    forecasts = load_forecasts(PREDS_PATH, ACTUALS_PATH)
-    context_hourly = load_context_hourly()
+    # sidebar: what to look at
+    st.sidebar.header("Selection")
+    pred_file = st.sidebar.selectbox(
+        "Forecast file",
+        options=[str(f) for f in pred_files],
+        format_func=lambda f: Path(f).stem,
+    )
+    info = read_file_info(pred_file)
+    data_mode = info["data_mode"]
+    model_version = info["model_version"]
 
-    data_mode = str(forecasts["data_mode"].iloc[0])
-    model_version = str(forecasts["model_version"].iloc[0])
-
-    st.sidebar.header("Filters & Time Selection")
-    available_dates = sorted(forecasts["local_date"].unique())
-    selected_date = st.sidebar.selectbox("Target Date (NYC Local Time)", available_dates, index=0)
-
-    day_df_all = forecasts[forecasts["local_date"] == selected_date]
+    selected_date = st.sidebar.selectbox("Day (NYC local time)", info["dates"], index=0)
+    with st.spinner("Loading forecasts and actuals..."):
+        day_df_all = load_forecasts(pred_file, selected_date)
+    if day_df_all.empty:
+        st.warning("No forecasts for this date.")
+        st.stop()
     available_hours = sorted(day_df_all["local_hour"].unique())
 
-    play_wave = st.sidebar.toggle("▶ Smooth 24h Live Wave (60 FPS)", value=False)
-
     selected_hour = st.sidebar.select_slider(
-        "Target Hour (Static Snapshot)",
+        "Hour",
         options=available_hours,
         value=available_hours[min(8, len(available_hours) - 1)],
         format_func=lambda h: f"{h:02d}:00",
-        disabled=play_wave,
     )
-
-    show_bike_flows = st.sidebar.toggle("🚲 Show A→B Bike Flows", value=True)
-
-    map_style = st.sidebar.radio(
-        "Map Display",
-        options=["Smooth Heatmap Wave", "Heatmap + Stations", "Station Points"],
-        index=0,
-    )
-
-    borough_options = ["All Boroughs"] + sorted(
-        [b for b in stations["borough"].dropna().unique() if b != "Unknown"]
-    )
+    borough_options = ["All Boroughs"] + sorted(b for b in stations["borough"].unique() if b != "Unknown")
     selected_borough = st.sidebar.selectbox("Borough", borough_options, index=0)
+
+    with st.sidebar.expander("Map options"):
+        show_points = st.checkbox("Show station points", value=False)
+        show_bike_flows = st.checkbox("Show bike animation 🚲", value=True)
 
     st.sidebar.divider()
     st.sidebar.caption(
-        f"**Model:** `{model_version}`\n\n"
-        f"**Mode:** `{data_mode}`\n\n"
-        f"**Cohort:** {len(stations)} stations"
+        f"Model `{model_version}` · mode `{data_mode}`" + (f" · fold `{info['fold']}`" if info["fold"] else "")
+        + f"\n\n{len(stations):,} cohort stations · data `{config.DATA_VERSION}`"
     )
 
     if selected_borough == "All Boroughs":
         filtered_stations = stations
     else:
         filtered_stations = stations[stations["borough"] == selected_borough]
+    day_df = day_df_all[day_df_all["station_id"].isin(set(filtered_stations["station_id"]))]
+    hour_df = day_df[day_df["local_hour"] == selected_hour]
 
-    filtered_ids = set(filtered_stations["station_id"])
-    day_df = day_df_all[day_df_all["station_id"].isin(filtered_ids)]
-    hour_df = day_df[day_df["local_hour"] == selected_hour].copy()
-
-    curr_hour_idx = available_hours.index(selected_hour)
-    prev_hour = available_hours[(curr_hour_idx - 1) % len(available_hours)]
-    prev_hour_df = day_df[day_df["local_hour"] == prev_hour].copy()
+    # header
+    st.title("PedalPulse – Hourly Citi Bike Demand")
+    mode_text = {
+        "dummy": f"**DUMMY DATA** · `{model_version}` · made-up numbers, not real results",
+        "validation": f"**VALIDATION BACKTEST** · `{model_version}` · fold `{info['fold']}` · historical forecasts, not live",
+        "test": f"**TEST (final holdout)** · `{model_version}` · historical forecasts, not live",
+    }.get(data_mode, f"Mode `{data_mode}`")
+    (st.warning if data_mode == "dummy" else st.info)(mode_text)
 
     target_utc = hour_df["target_start_utc"].iloc[0]
-    origin_utc = hour_df["origin_utc"].iloc[0]
-    origin_local = origin_utc.tz_convert(LOCAL_TZ)
     target_local = target_utc.tz_convert(LOCAL_TZ)
-
-    context_str = f"Day: {WEEKDAYS_EN[target_local.weekday()]}"
-    if not context_hourly.empty:
-        ctx_match = context_hourly[context_hourly["hour_utc"] == target_utc]
-        if not ctx_match.empty:
-            row_ctx = ctx_match.iloc[0]
-            if bool(row_ctx.get("is_holiday", False)) and pd.notna(row_ctx.get("holiday_name")):
-                context_str += f" ({row_ctx['holiday_name']})"
-            if pd.notna(row_ctx.get("temperature_2m")):
-                temp_c = float(row_ctx["temperature_2m"])
-                rain_mm = float(row_ctx.get("precipitation", 0.0) or 0.0)
-                wind_kmh = float(row_ctx.get("wind_speed_10m", 0.0) or 0.0)
-                context_str += f" · Weather Forecast: {temp_c:.1f} °C, {rain_mm:.1f} mm precip, {wind_kmh:.0f} km/h wind"
-
-    if "dummy" in data_mode.lower():
-        st.warning(
-            f"Test mode: Synthetic data active (`{model_version}`). "
-            f"Forecast origin: {origin_local.strftime('%Y-%m-%d %H:%M %Z')}"
-        )
-    else:
+    origin_local = hour_df["origin_utc"].iloc[0].tz_convert(LOCAL_TZ)
+    context = [f"{WEEKDAYS_EN[target_local.weekday()]}, {target_local.strftime('%Y-%m-%d %H:%M %Z')}"]
+    ctx = context_hourly[context_hourly["hour_utc"] == target_utc]
+    if not ctx.empty:
+        row = ctx.iloc[0]
+        if bool(row["is_holiday"]) and pd.notna(row["holiday_name"]):
+            context.append(str(row["holiday_name"]))
+        if pd.notna(row["temperature_2m"]):
+            context.append(
+                f"weather forecast {row['temperature_2m']:.0f} °C, {row['precipitation']:.1f} mm, "
+                f"{row['wind_speed_10m']:.0f} km/h wind"
+            )
+    context.append(f"forecast made {origin_local.strftime('%Y-%m-%d %H:%M')}")
+    st.caption(" · ".join(context))
+    if (day_df_all["status"] == "no_actuals").all():
         st.caption(
-            f"**Target Hour:** {target_local.strftime('%Y-%m-%d %H:%M %Z')} · {context_str} · "
-            f"**Forecast Origin:** {origin_local.strftime('%Y-%m-%d %H:%M %Z')}"
+            f"Actuals for this day are not downloaded (`{SPLITS[split_for_day(selected_date)]}` "
+            "missing in `data/release/`), so only forecasts are shown."
         )
 
-    render_methodology_expander()
-
-    map_df = filtered_stations.merge(hour_df, on="station_id", how="left")
-    missing_coords = int(map_df[["lat", "lon"]].isna().any(axis=1).sum())
-    valid_map_df = map_df.dropna(subset=["lat", "lon"]).copy()
-
-    valid_map_df["color"] = valid_map_df["prediction"].apply(assign_color)
-    valid_map_df["pred_weight"] = valid_map_df["prediction"].fillna(0.0).astype(float)
-    valid_map_df["pred_label"] = valid_map_df["prediction"].apply(
-        lambda x: f"{x:.1f}" if pd.notna(x) else "missing"
-    )
-    valid_map_df["actual_label"] = valid_map_df.apply(
-        lambda r: f"{int(r['pickups'])}"
-        if pd.notna(r.get("pickups"))
-        else ("missing" if r.get("status") == "missing" else "pending"),
-        axis=1,
-    )
-    valid_map_df["diff_label"] = valid_map_df.apply(
-        lambda r: f"{(r['prediction'] - r['pickups']):+.1f}"
-        if pd.notna(r.get("pickups")) and pd.notna(r.get("prediction"))
-        else "–",
-        axis=1,
-    )
-
-    obs_hour = map_df[map_df["pickups"].notna() & map_df["prediction"].notna()]
-    total_pred = float(map_df["prediction"].sum())
+    # KPIs for the selected hour
+    obs_hour = hour_df[hour_df["pickups"].notna()]
+    total_pred = float(hour_df["prediction"].sum())
     total_actual = float(obs_hour["pickups"].sum()) if not obs_hour.empty else None
     hour_mae = float((obs_hour["prediction"] - obs_hour["pickups"]).abs().mean()) if not obs_hour.empty else None
+    day_obs = day_df[day_df["pickups"].notna()]
+    day_mae = float((day_obs["prediction"] - day_obs["pickups"]).abs().mean()) if not day_obs.empty else None
 
-    col1, col2, col3, col4 = st.columns(4)
-    with col1.container(border=True):
-        delta_str = f"{total_pred - total_actual:+.0f} vs. Actual ({int(total_actual)})" if total_actual is not None else None
-        st.metric("Total Forecast (trips/h)", f"{total_pred:.0f}", delta=delta_str, delta_color="off")
-    with col2.container(border=True):
-        st.metric("Avg per Station (trips/h)", f"{map_df['prediction'].mean():.2f}")
-    with col3.container(border=True):
-        st.metric(
-            "Hourly MAE (all stations)",
-            f"{hour_mae:.2f}" if hour_mae is not None else "–",
-        )
-    with col4.container(border=True):
-        st.metric(
-            "Stations on Map",
-            f"{len(valid_map_df)} / {len(filtered_stations)}",
-            help=f"{missing_coords} station(s) missing GPS coordinates",
-        )
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric(f"Forecast at {selected_hour:02d}:00", f"{total_pred:,.0f} trips")
+    k2.metric(f"Actual at {selected_hour:02d}:00", f"{total_actual:,.0f} trips" if total_actual is not None else "–")
+    k3.metric("MAE this hour", f"{hour_mae:.2f}" if hour_mae is not None else "–", help="Mean absolute error per station")
+    k4.metric("MAE whole day", f"{day_mae:.2f}" if day_mae is not None else "–", help="Mean absolute error per station and hour")
 
-    render_citywide_day_curve(
-        day_df=day_df,
-        selected_date=selected_date,
-        selected_hour=selected_hour,
-        selected_borough=selected_borough,
-    )
+    tab_map, tab_station, tab_method = st.tabs(["🗺️ Map", "📍 Station profile", "ℹ️ Accuracy & method"])
 
-    map_col, top_col = st.columns([2.2, 1.0])
-
-    with map_col:
-        center_lat = float(valid_map_df["lat"].mean()) if not valid_map_df.empty else 40.75
-        center_lon = float(valid_map_df["lon"].mean()) if not valid_map_df.empty else -73.98
-        zoom_level = 11.0 if selected_borough == "All Boroughs" else 12.2
-
-        if play_wave:
-            st.subheader(f"Live 24h Demand Wave ({selected_date})")
-            render_smooth_wave_player(
-                filtered_stations=filtered_stations,
-                day_df=day_df,
-                available_hours=available_hours,
-                selected_date=selected_date,
-                selected_borough=selected_borough,
-                map_style=map_style,
-                show_bike_flows=show_bike_flows,
-                center_lat=center_lat,
-                center_lon=center_lon,
-                zoom_level=zoom_level,
+    with tab_map:
+        map_col, top_col = st.columns([2.0, 1.15])
+        with map_col:
+            map_stations = filtered_stations.dropna(subset=["lat", "lon"])
+            render_map(
+                map_stations,
+                day_df,
+                available_hours,
+                start_hour=selected_hour,
+                show_flows=show_bike_flows,
+                show_points=show_points,
+                zoom=10.8 if selected_borough == "All Boroughs" else 12.0,
             )
-        else:
-            st.subheader(f"Map View ({selected_date}, {selected_hour:02d}:00)")
-            layers = []
-            if map_style in ["Smooth Heatmap Wave", "Heatmap + Stations"]:
-                layers.append(
-                    pdk.Layer(
-                        "HeatmapLayer",
-                        data=valid_map_df,
-                        get_position="[lon, lat]",
-                        get_weight="pred_weight",
-                        radiusPixels=48,
-                        intensity=1.35,
-                        threshold=0.04,
-                        opacity=0.80,
-                    )
-                )
-
-            if map_style in ["Station Points", "Heatmap + Stations"]:
-                layers.append(
-                    pdk.Layer(
-                        "ScatterplotLayer",
-                        data=valid_map_df,
-                        get_position="[lon, lat]",
-                        get_fill_color="color",
-                        get_radius=45 if map_style == "Heatmap + Stations" else 55,
-                        radius_min_pixels=2 if map_style == "Heatmap + Stations" else 3,
-                        radius_max_pixels=10 if map_style == "Heatmap + Stations" else 12,
-                        pickable=True,
-                    )
-                )
-
-            if show_bike_flows:
-                flows_df = build_bike_flows(valid_map_df, prev_hour_df, progress_t=0.55)
-                if not flows_df.empty:
-                    layers.append(
-                        pdk.Layer(
-                            "ArcLayer",
-                            data=flows_df,
-                            get_source_position="[lon_a, lat_a]",
-                            get_target_position="[lon_b, lat_b]",
-                            get_source_color=[56, 189, 248, 175],
-                            get_target_color=[249, 115, 22, 225],
-                            get_width="arc_width",
-                            great_circle=False,
-                        )
-                    )
-                    layers.append(
-                        pdk.Layer(
-                            "IconLayer",
-                            data=flows_df,
-                            get_position="[lon_bike, lat_bike]",
-                            get_icon="icon_data",
-                            get_size=28,
-                            size_units="'pixels'",
-                            pickable=True,
-                        )
-                    )
-
-            view_state = pdk.ViewState(
-                latitude=center_lat,
-                longitude=center_lon,
-                zoom=zoom_level,
-                pitch=28 if show_bike_flows else 0,
+            n_missing = len(filtered_stations) - len(map_stations)
+            st.caption(
+                "Press ▶ in the map to play the day. The numbers above and the table follow the hour in the sidebar."
+                + (f" {n_missing} stations have no coordinates and are not on the map." if n_missing else "")
             )
-
-            tooltip = (
-                {
-                    "html": (
-                        "<b>{station_name}</b><br/>"
-                        "<span style='color:#cbd5e1;'>{borough} · ID: {station_id}</span><br/>"
-                        "Forecast: <b>{pred_label}</b> / h<br/>"
-                        "Actual: <b>{actual_label}</b> (Error: {diff_label})"
-                    ),
-                    "style": {"backgroundColor": "#1e293b", "color": "white", "fontSize": "12px"},
-                }
-                if map_style != "Smooth Heatmap Wave"
-                else None
+        with top_col:
+            st.markdown(f"**Top 10 stations at {selected_hour:02d}:00**")
+            top_df = (
+                hour_df.merge(filtered_stations[["station_id", "station_name"]], on="station_id")
+                [["station_name", "prediction", "pickups"]]
+                .sort_values("prediction", ascending=False)
+                .head(10)
             )
+            st.dataframe(
+                top_df,
+                use_container_width=True,
+                hide_index=True,
+                height=387,
+                column_config={
+                    "station_name": st.column_config.TextColumn("Station"),
+                    "prediction": st.column_config.NumberColumn("Forecast", format="%.1f", width="small"),
+                    "pickups": st.column_config.NumberColumn("Actual", format="%d", width="small"),
+                },
+            )
+        render_citywide_day_curve(day_df, selected_date, selected_hour, selected_borough)
 
-            st.pydeck_chart(pdk.Deck(layers=layers, initial_view_state=view_state, tooltip=tooltip))
+    with tab_station:
+        render_station_detail(filtered_stations, day_df, selected_date, selected_borough)
 
-        render_legend(map_style, show_bike_flows)
-
-    with top_col:
-        st.subheader(f"Top 10 Stations ({selected_hour:02d}:00)")
-        top_df = (
-            map_df[["station_name", "borough", "prediction", "pickups"]]
-            .dropna(subset=["prediction"])
-            .sort_values("prediction", ascending=False)
-            .head(10)
-            .copy()
-        )
-        max_val = max(float(top_df["prediction"].max()), 1.0) if not top_df.empty else 1.0
-        st.dataframe(
-            top_df,
-            use_container_width=True,
-            hide_index=True,
-            height=485,
-            column_config={
-                "station_name": st.column_config.TextColumn("Station"),
-                "borough": st.column_config.TextColumn("Borough"),
-                "prediction": st.column_config.ProgressColumn(
-                    "Forecast",
-                    format="%.1f",
-                    min_value=0.0,
-                    max_value=max_val,
-                ),
-                "pickups": st.column_config.NumberColumn("Actual", format="%d"),
-            },
-        )
-
-    render_station_detail(
-        stations=filtered_stations,
-        day_df=day_df,
-        selected_date=selected_date,
-        selected_borough=selected_borough,
-    )
+    with tab_method:
+        render_method_tab(pred_file, info)
 
 
 if __name__ == "__main__":
