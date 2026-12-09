@@ -345,6 +345,55 @@ def render_map(
     components.html(html, height=height + 6)
 
 
+@st.cache_data
+def load_shap() -> pd.DataFrame | None:
+    path = config.REPORTS_DIR / "results" / "shap_importance.csv"
+    return pd.read_csv(path) if path.exists() else None
+
+
+@st.cache_data
+def load_station_osm() -> pd.DataFrame | None:
+    path = config.PROCESSED_DIR / "station_osm.parquet"
+    if not path.exists():
+        return None
+    df = pd.read_parquet(path)
+    df["station_id"] = df["station_id"].astype(str)
+    return df
+
+
+def render_shap_section() -> None:
+    st.divider()
+    st.markdown("**What drives the forecast? (SHAP)**")
+    table = load_shap()
+    if table is None:
+        st.info("SHAP values are not computed yet. Run `uv run python -m pedalpulse.explain` once (needs the saved model).")
+        return
+    meta = table.iloc[0]
+    by_group = table.groupby("group")["share"].sum().sort_values(ascending=False)
+    c_text, c_fig = st.columns([1.0, 1.6])
+    with c_text:
+        st.markdown(
+            f"SHAP splits every forecast into the contributions of the features. Model `{meta['model']}`, "
+            f"{int(meta['rows']):,} random station-hours from {meta['start']} to {meta['end']}."
+        )
+        st.dataframe(
+            by_group.rename("Share of total |SHAP|").reset_index().rename(columns={"group": "Feature group"}),
+            width="stretch", hide_index=True,
+            column_config={"Share of total |SHAP|": st.column_config.ProgressColumn(format="percent", min_value=0, max_value=1)},
+        )
+        st.caption(
+            "The model has a Poisson objective, so SHAP values are on the log scale: +0.3 means the feature "
+            "multiplies the forecast by about 1.35. SHAP shows what the model uses, not what causes demand."
+        )
+    with c_fig:
+        fig = config.FIGURES_DIR / "15_shap_importance.png"
+        if fig.exists():
+            st.image(str(fig))
+    dep = config.FIGURES_DIR / "16_shap_dependence.png"
+    if dep.exists():
+        st.image(str(dep))
+
+
 def render_method_tab(pred_file: str, info: dict) -> None:
     mode = info["data_mode"]
     fold = info["fold"]
@@ -707,6 +756,23 @@ def render_station_detail(
         + (f"; bias {period['bias']:+.2f}, mean {period['mean_pickups']:.1f} pickups/h" if period is not None else ""),
     )
 
+    facts = []
+    loaded = load_clusters()
+    if loaded is not None:
+        match = loaded[0][loaded[0]["station_id"] == selected_sid]
+        if not match.empty:
+            facts.append(f"Station type: {match.iloc[0]['cluster']}")
+    osm = load_station_osm()
+    if osm is not None:
+        match = osm[osm["station_id"] == selected_sid]
+        if not match.empty:
+            r = match.iloc[0]
+            facts.append(
+                f"nearest subway entrance {r['subway_dist_m']:.0f} m, {int(r['subway_entrances_500m'])} entrances within 500 m (OpenStreetMap)"
+            )
+    if facts:
+        st.caption(" · ".join(facts))
+
     if observed_df.empty:
         st.info(
             "No observed actuals for this station on this date (status inactive, or the station-hour file is not downloaded)."
@@ -975,6 +1041,7 @@ def main() -> None:
 
     with tab_method:
         render_method_tab(pred_file, info)
+        render_shap_section()
 
 
 if __name__ == "__main__":
