@@ -82,6 +82,21 @@ uv run python -m pedalpulse.final_test --unlock                            # onl
 
 `--stations 200` is a fixed random sample of the cohort (seed 19); `--full` trains on all stations from the feature store and needs about 9 GB of memory. Forecast files follow [`docs/forecast_contract.md`](docs/forecast_contract.md).
 
+## Dashboard and extensions
+
+The Streamlit dashboard shows the saved forecasts per day and station: a map with an hourly replay (forecast, actual or difference), a station profile, an error map, station types and the model accuracy. It reads every file in `data/predictions/` (format in [`docs/forecast_contract.md`](docs/forecast_contract.md)) and the actuals from the release files.
+
+```bash
+uv sync --group app                                  # streamlit, pydeck, altair
+uv run python -m pedalpulse.dummy_forecast           # optional: dummy forecasts if no model output exists yet
+uv run python -m pedalpulse.clusters                 # station types (k-means on daily profiles), figure 14
+uv run python -m pedalpulse.osm                      # distance to subway entrances from OpenStreetMap, figure 17
+uv run python -m pedalpulse.explain                  # SHAP values of lightgbm-v1 (fold f4), figures 15 and 16
+uv run streamlit run app/dashboard.py
+```
+
+`explain` needs the saved model in `data/models/lightgbm-v1_f4_all/`. `osm` downloads the subway entrances once and caches them in `data/raw/`. Without uv, install the dashboard packages with `pip install streamlit pydeck altair`. The dashboard shows historical backtests, not live forecasts.
+
 ## Documentation
 
 - [`docs/data_contract.md`](docs/data_contract.md): tables, columns, time convention, status rules
@@ -90,6 +105,7 @@ uv run python -m pedalpulse.final_test --unlock                            # onl
 - [`notebooks/01_eda.ipynb`](notebooks/01_eda.ipynb): exploratory analysis on the dev file; figures in `reports/figures/`
 - [`docs/forecast_contract.md`](docs/forecast_contract.md): format of the forecast files for the dashboard
 - [`docs/genai_log.md`](docs/genai_log.md): use of generative AI
+- - [`app/dashboard.py`](app/dashboard.py): Streamlit dashboard
 
 ## Licence
 
