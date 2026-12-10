@@ -105,7 +105,7 @@ uv run streamlit run app/dashboard.py
 - [`notebooks/01_eda.ipynb`](notebooks/01_eda.ipynb): exploratory analysis on the dev file; figures in `reports/figures/`
 - [`docs/forecast_contract.md`](docs/forecast_contract.md): format of the forecast files for the dashboard
 - [`docs/genai_log.md`](docs/genai_log.md): use of generative AI
-- - [`app/dashboard.py`](app/dashboard.py): Streamlit dashboard
+- [`app/dashboard.py`](app/dashboard.py): Streamlit dashboard
 
 ## Licence
 
