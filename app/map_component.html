@@ -7,15 +7,22 @@
 <script src="__DECK_SRC__"></script>
 <style>
   body { margin: 0; font-family: "Source Sans Pro", -apple-system, "Segoe UI", Roboto, sans-serif; background: #0b1220; }
-  #wrap { position: relative; width: 100%; height: __HEIGHT__px; border-radius: 8px; overflow: hidden; }
-  #map { position: absolute; inset: 0; }
+  #wrap { position: relative; width: 100%; height: __HEIGHT__px; border-radius: 16px; overflow: hidden; }
+  #map { position: absolute; inset: 0 0 150px; }
+  #timeline { left: 10px; right: 10px; bottom: 58px; padding: 8px 12px; }
+  #curve { display: block; width: 100%; height: 48px; }
+  .axis { display: flex; justify-content: space-between; }
+  #mode { background: #172338; color: #fff; border: 1px solid #53627a; border-radius: 4px; padding: 4px; }
+  .maplibregl-ctrl-bottom-right { bottom: 0 !important; }
+  @media (max-width: 520px) { #controls { gap: 6px; padding: 8px; } #total { min-width: 0; } #slider { min-width: 0; } }
   .panel {
-    position: absolute; z-index: 5; background: rgba(15, 23, 42, 0.82); color: #e2e8f0;
-    border: 1px solid rgba(148, 163, 184, 0.2); border-radius: 8px; font-size: 13px;
+    position: absolute; z-index: 5; background: rgba(14, 25, 41, 0.94); color: #ecf4ff;
+    border: 1px solid rgba(148, 163, 184, 0.2); border-radius: 12px; font-size: 14px;
   }
   #controls { left: 10px; right: 10px; bottom: 10px; display: flex; align-items: center; gap: 12px; padding: 8px 12px; }
-  #play { background: #ea580c; color: white; border: 0; border-radius: 6px; width: 34px; height: 28px; cursor: pointer; font-size: 14px; }
-  #slider { flex: 1; accent-color: #ea580c; }
+  #play { background: #f6a263; color: #111d2c; border: 0; border-radius: 6px; width: 42px; height: 32px; cursor: pointer; font-size: 14px; }
+  #slider { flex: 1; accent-color: #f6a263; }
+  #play:focus-visible, #slider:focus-visible, #mode:focus-visible { outline: 2px solid #a4d5ff; outline-offset: 3px; }
   #clock { font-weight: 700; font-variant-numeric: tabular-nums; min-width: 48px; }
   #total { color: #94a3b8; min-width: 120px; text-align: right; font-variant-numeric: tabular-nums; }
   #legend { top: 10px; left: 10px; padding: 8px 10px; line-height: 1.5; }
@@ -29,14 +36,20 @@
 <div id="wrap">
   <div id="map"></div>
   <div id="legend" class="panel">
-    <div><b>Forecast pickups / hour</b></div>
+    <label for="mode">Map view</label>
+    <select id="mode"><option value="forecast">Forecast</option><option value="actual">Actual</option><option value="difference">Difference</option></select>
     <div id="legend-items"></div>
     <div id="flow-note" class="note"></div>
   </div>
+  <div id="timeline" class="panel">
+    <div id="curve-label">Hourly pickups · forecast</div>
+    <svg id="curve" viewBox="0 0 600 48" preserveAspectRatio="none" aria-hidden="true"></svg>
+    <div class="axis note"><span id="first-hour"></span><span>NYC local time</span><span id="last-hour"></span></div>
+  </div>
   <div id="controls" class="panel">
-    <button id="play" title="Play / pause">▶</button>
+    <button id="play" type="button" aria-label="Play replay">▶</button>
     <span id="clock">00:00</span>
-    <input id="slider" type="range" min="0" step="0.01" value="0" />
+    <input id="slider" type="range" aria-label="Hour of day" min="0" step="0.01" value="0" />
     <span id="total"></span>
   </div>
 </div>
@@ -47,27 +60,77 @@ const BREAKS = [2, 6, 12, 20];
 const COLORS = [[65, 182, 196], [44, 127, 184], [253, 174, 97], [244, 109, 67], [215, 48, 39]];
 const SECONDS_PER_HOUR = 1.2;
 
-// legend
+const mode = document.getElementById("mode");
+const hasActual = D.observedTotal.some(value => value !== null);
+mode.options[1].disabled = !hasActual;
+mode.options[2].disabled = !hasActual;
 const labels = ["< 2", "2–6", "6–12", "12–20", "≥ 20"];
-document.getElementById("legend-items").innerHTML = labels.map((l, i) =>
-  `<span class="dot" style="background:rgb(${COLORS[i].join(",")})"></span>${l}`).join("");
-if (D.showFlows) {
-  document.getElementById("flow-note").textContent =
-    "🚲 illustration: bikes ride from stations where demand drops to stations where it rises (not real trips)";
+const under = [75, 181, 244], over = [255, 153, 71], neutral = [179, 192, 211];
+const comparison = D.observedTotal.map((actual, i) => actual === null ? null : D.observedForecast[i] - actual);
+
+function updateLegend() {
+  const difference = mode.value === "difference";
+  const entries = difference ? ["Underforecast", "Within ±1", "Overforecast"] : labels;
+  const colors = difference ? [under, neutral, over] : COLORS;
+  document.getElementById("legend-items").innerHTML = entries.map((label, i) =>
+    `<span class="dot" style="background:rgb(${colors[i].join(",")})"></span>${label}`).join("");
+  document.getElementById("flow-note").textContent = D.showFlows && mode.value === "forecast"
+    ? "Illustration of changing forecast demand. Lines do not represent trips."
+    : difference ? "Forecast minus actual · observed station-hours only" : "Pickups per station per hour";
 }
 
-function colorFor(w) {
-  let i = 0;
-  while (i < BREAKS.length && w >= BREAKS[i]) i++;
-  return COLORS[i];
+function colorFor(value) {
+  if (mode.value === "difference") return value < -1 ? under : value > 1 ? over : neutral;
+  let index = 0;
+  while (index < BREAKS.length && value >= BREAKS[index]) index++;
+  return COLORS[index];
 }
 
-// weight of station i at fractional time t (linear blend between two hours)
-function weightAt(i, t) {
-  const h0 = Math.floor(t) % N_HOURS;
+// value of station i in one full hour for the current map view
+function valueAt(i, hour) {
+  const forecast = D.w[hour][i];
+  const actual = D.a[hour][i];
+  if (mode.value === "forecast") return forecast;
+  if (actual === null) return null;
+  return mode.value === "actual" ? actual : forecast - actual;
+}
+
+// linear blend between two hours so the map changes smoothly
+function weightAt(i, time) {
+  const h0 = Math.min(Math.floor(time), N_HOURS - 1);
   const h1 = Math.min(h0 + 1, N_HOURS - 1);
-  const a = t - Math.floor(t);
-  return D.w[h0][i] * (1 - a) + D.w[h1][i] * a;
+  const v0 = valueAt(i, h0);
+  const v1 = valueAt(i, h1);
+  if (v0 === null) return null;
+  if (v1 === null) return v0;
+  const a = time - h0;
+  return v0 * (1 - a) + v1 * a;
+}
+
+function totalsForMode() {
+  if (mode.value === "actual") return D.observedTotal;
+  if (mode.value === "difference") return comparison;
+  return D.totals;
+}
+
+function updateCurve(hour) {
+  const values = totalsForMode();
+  const difference = mode.value === "difference";
+  const scaleValues = difference ? values : [...D.totals, ...D.observedTotal];
+  const upper = Math.max(1, ...scaleValues.filter(value => value !== null).map(Math.abs));
+  const y = value => difference ? 24 - 21 * value / upper : 45 - 42 * value / upper;
+  const x = index => 3 + 594 * index / Math.max(1, N_HOURS - 1);
+  let path = "";
+  values.forEach((value, i) => {
+    if (value !== null) path += `${i && values[i - 1] !== null ? "L" : "M"}${x(i)} ${y(value)} `;
+  });
+  const point = values[hour] === null ? "" : `<circle cx="${x(hour)}" cy="${y(values[hour])}" r="3" fill="#ff9947"/>`;
+  document.getElementById("curve").innerHTML =
+    (difference ? '<path d="M3 24H597" stroke="#64748b"/>' : "") +
+    `<path d="${path}" fill="none" stroke="#75c7ed" stroke-width="2" vector-effect="non-scaling-stroke"/>` +
+    `<path d="M${x(hour)} 1V47" stroke="#ff9947"/>` + point;
+  document.getElementById("curve-label").textContent = difference
+    ? "Hourly difference · forecast minus actual" : `Hourly pickups · ${mode.value}`;
 }
 
 const stations = D.st.map((s, i) => ({ i, lon: s[0], lat: s[1], name: s[2] }));
@@ -82,8 +145,19 @@ const clock = document.getElementById("clock");
 const total = document.getElementById("total");
 slider.max = N_HOURS - 1;
 slider.value = t;
-playBtn.onclick = () => { playing = !playing; playBtn.textContent = playing ? "❚❚" : "▶"; lastTs = performance.now(); };
-slider.oninput = (e) => { t = parseFloat(e.target.value); playing = false; playBtn.textContent = "▶"; };
+slider.setAttribute("aria-valuetext", D.hours[Math.floor(t)]);
+document.getElementById("first-hour").textContent = D.hours[0];
+document.getElementById("last-hour").textContent = D.hours[N_HOURS - 1];
+playBtn.disabled = N_HOURS < 2;
+mode.onchange = () => { updateLegend(); lastStep = -1; };
+updateLegend();
+function setPlaying(value) {
+  playing = value;
+  playBtn.textContent = value ? "❚❚" : "▶";
+  playBtn.setAttribute("aria-label", value ? "Pause replay" : "Play replay");
+}
+playBtn.onclick = () => { if (!playing && t >= N_HOURS - 1) t = 0; setPlaying(!playing); lastTs = performance.now(); };
+slider.oninput = (e) => { t = parseFloat(e.target.value); setPlaying(false); };
 
 function bikeIcon(flow) {
   // mirror the bike when it rides to the west so it never drives backwards
@@ -95,8 +169,8 @@ function layersAt(time, step) {
     id: "glow",
     data: stations,
     getPosition: (d) => [d.lon, d.lat],
-    getRadius: (d) => 30 + 38 * Math.sqrt(weightAt(d.i, time)),
-    getFillColor: (d) => { const w = weightAt(d.i, time); return [...colorFor(w), Math.min(25 + 5 * w, 85)]; },
+    getRadius: (d) => 30 + 38 * Math.sqrt(Math.abs(weightAt(d.i, time) ?? 0)),
+    getFillColor: (d) => { const w = weightAt(d.i, time); return w === null ? [0, 0, 0, 0] : [...colorFor(w), Math.min(25 + 5 * Math.abs(w), 85)]; },
     radiusUnits: "meters",
     radiusMinPixels: 1,
     parameters: { depthTest: false, blend: true, blendFunc: [770, 1] }, // additive: dense areas light up
@@ -113,12 +187,15 @@ function layersAt(time, step) {
       getRadius: 28,
       radiusMinPixels: 1.5,
       radiusMaxPixels: 6,
-      getFillColor: (d) => [...colorFor(weightAt(d.i, time)), 230],
+      getFillColor: (d) => {
+        const value = weightAt(d.i, time);
+        return value === null ? [0, 0, 0, 0] : [...colorFor(value), 230];
+      },
       updateTriggers: { getFillColor: step },
     }));
   }
 
-  if (D.showFlows) {
+  if (D.showFlows && mode.value === "forecast") {
     const h = Math.floor(time) % N_HOURS;
     const flows = D.flows[h];
     const p = time - Math.floor(time); // progress of the ride within the hour
@@ -155,8 +232,7 @@ map.addControl(new maplibregl.AttributionControl({ compact: true }), "bottom-rig
 const overlay = new deck.MapboxOverlay({
   layers: [],
   getTooltip: ({ object }) => object && object.name !== undefined ? {
-    html: `<b>${object.name}</b><br/>Forecast: ${weightAt(object.i, t).toFixed(1)} / h` +
-          (D.a[Math.floor(t) % N_HOURS][object.i] === null ? "" : `<br/>Actual: ${D.a[Math.floor(t) % N_HOURS][object.i]}`),
+    text: `${object.name}\n${mode.selectedOptions[0].text}: ${weightAt(object.i, t)?.toFixed(1) ?? "Unavailable"}`,
     style: { backgroundColor: "#1e293b", color: "white", fontSize: "12px" },
   } : null,
 });
@@ -167,17 +243,21 @@ function frame(now) {
   lastTs = now;
   if (playing) {
     t += dt / SECONDS_PER_HOUR;
-    if (t >= N_HOURS - 1) t = 0;
+    if (t >= N_HOURS - 1) { t = N_HOURS - 1; setPlaying(false); }
     slider.value = t;
   }
   // redraw at most 30 times per second and only when time moved
-  const step = Math.round(t * 30);
+  const step = Math.floor(t * 30);
   if (step !== lastStep) {
     lastStep = step;
     const h = Math.floor(t) % N_HOURS;
     clock.textContent = D.hours[h];
-    const tot = D.totals[h] * (1 - (t - h)) + D.totals[Math.min(h + 1, N_HOURS - 1)] * (t - h);
-    total.textContent = `${Math.round(tot).toLocaleString("en-US")} trips/h`;
+    const value = totalsForMode()[h];
+    const rounded = Math.round(value);
+    const signed = mode.value === "difference" && rounded > 0 ? "+" : "";
+    total.textContent = value === null ? "No observations" : `${signed}${rounded.toLocaleString("en-US")} pickups/h`;
+    slider.setAttribute("aria-valuetext", D.hours[h]);
+    updateCurve(h);
     overlay.setProps({ layers: layersAt(t, step) });
   }
   requestAnimationFrame(frame);

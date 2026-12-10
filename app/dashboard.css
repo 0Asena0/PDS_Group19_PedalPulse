@@ -1,0 +1,89 @@
+:root {
+  --pp-ink: #122139;
+  --pp-muted: #52657b;
+  --pp-surface: #fff;
+  --pp-line: #dce5ef;
+  --pp-accent: #1d5cd4;
+}
+
+[data-testid="stAppViewContainer"] .main .block-container,
+[data-testid="stMainBlockContainer"] {
+  max-width: 90rem;
+  padding-top: 3.75rem;
+  padding-bottom: 4rem;
+}
+
+.pp-hero {
+  color: #f5f8ff;
+  background:
+    radial-gradient(ellipse at 92% 18%, #254d78 0%, transparent 48%),
+    linear-gradient(118deg, #0d1828, #142945);
+  border: 1px solid #284361;
+  border-radius: 22px;
+  padding: clamp(20px, 4vw, 54px);
+  margin-bottom: .65rem;
+}
+.pp-hero .pp-brand {
+  color: #a4d5ff;
+  font-size: .82rem;
+  font-weight: 700;
+  letter-spacing: .13em;
+  margin: 0 0 .7rem;
+}
+.pp-hero h1 {
+  margin: 0;
+  padding: 0;
+  color: inherit;
+  font-size: clamp(2.15rem, 5.3vw, 5rem);
+  font-weight: 750;
+  letter-spacing: -.055em;
+  line-height: 1.02;
+}
+.pp-hero .pp-context {
+  color: #c9daeb;
+  margin: .9rem 0 0;
+  font-size: 1rem;
+}
+
+[data-testid="stTabs"] [role="tablist"] {
+  gap: .45rem;
+  overflow-x: auto;
+  padding-bottom: .35rem;
+}
+[data-testid="stTabs"] [role="tab"] {
+  border-radius: .65rem .65rem 0 0;
+  padding: .5rem .85rem;
+  min-height: 2.8rem;
+  font-weight: 650;
+}
+[data-testid="stTabs"] [role="tab"]:hover,
+[data-testid="stTabs"] [role="tab"][aria-selected="true"] {
+  background: #dbeafe;
+  color: #153f8a;
+}
+[data-testid="stMetric"] {
+  background: var(--pp-surface);
+  color: var(--pp-ink);
+  border: 1px solid var(--pp-line);
+  border-radius: 14px;
+  padding: .85rem 1rem;
+}
+[data-testid="stMetricLabel"],
+[data-testid="stMetricValue"] {
+  color: var(--pp-ink);
+}
+[data-testid="stMetricValue"] {
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -.035em;
+}
+[data-testid="stMetricValue"] > div {
+  font-size: clamp(1.2rem, 2.1vw, 1.85rem);
+}
+[data-testid="stIFrame"],
+[data-testid="stDeckGlJsonChart"] {
+  border-radius: 15px;
+}
+[data-testid="stExpander"] details {
+  border-color: var(--pp-line);
+  border-radius: 12px;
+}
