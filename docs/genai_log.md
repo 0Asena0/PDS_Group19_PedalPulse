@@ -53,7 +53,7 @@ What is mine and what is the tool's: Claude chose the code structure and wrote t
 
 ## Dashboard part (Sandra Engelbrecht)
 
-I used two assistants. Gemini (Google) in a chat: it wrote the first versions of `app/dashboard.py` (map, filters, station view, 24-hour animation) and an early forecast prototype (`src/pedalpulse/train_forecast.py`, not part of the final pipeline). Claude (Anthropic) as a coding agent with read access to the repository: it switched the dashboard to the team's data (forecast files from modelling, actuals via `load_station_hours`), rebuilt the map component and added the day overview, error map, the "notable on this day" facts and the station clustering (`src/pedalpulse/clusters.py`). I copied the code into my branch and committed it myself.
+I used two assistants. Gemini (Google) in a chat: it wrote the first versions of `app/dashboard.py` (map, filters, station view, 24-hour animation) and an early forecast prototype (`src/pedalpulse/train_forecast.py`, not part of the final pipeline). Claude (Anthropic) as a coding agent with read access to the repository: it switched the dashboard to the team's data (forecast files from modelling, actuals via `load_station_hours`), rebuilt the map component and added the day overview, error map, the "notable on this day" facts, the station clustering (`src/pedalpulse/clusters.py`), the SHAP explanation of the model (`src/pedalpulse/explain.py`) and the distance to the subway from OpenStreetMap (`src/pedalpulse/osm.py`). I copied the code into my branch and committed it myself.
 
 Prompt: I worked step by step in German in a running conversation, describing what the dashboard should show and pasting screenshots and error messages; the requirements came from our roadmap and the forecast contract.
 
@@ -62,6 +62,7 @@ How I checked the output:
 - The error over the whole validation file matches the modelling results (WAPE 0.424 for all stations on fold f4).
 - Compared the numbers in the dashboard (totals per hour, MAE per day) with the values computed directly from the files for a few days.
 - Clicked through all views for several days and boroughs; the existing tests still pass after merging `main`.
+- SHAP: the script checks that the SHAP values of every row add up to the model's own forecast. OSM: spot checks of known stations (W 31 St & 7 Ave next to Penn Station: 66 m to the nearest entrance).
 
 Problems found and fixed:
 

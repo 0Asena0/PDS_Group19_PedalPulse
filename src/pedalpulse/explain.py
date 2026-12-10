@@ -114,7 +114,7 @@ def main() -> None:
     parser.add_argument("--start", type=date.fromisoformat, default=date(2025, 7, 1))
     parser.add_argument("--end", type=date.fromisoformat, default=date(2025, 9, 30))
     parser.add_argument("--stations", type=int, default=200, help="size of the fixed station sample")
-    parser.add_argument("--rows", type=int, default=50_000, help="random station-hours to explain (SHAP is slow)")
+    parser.add_argument("--rows", type=int, default=20_000, help="random station-hours to explain (SHAP is slow)")
     args = parser.parse_args()
 
     path = MODELS_DIR / args.model
